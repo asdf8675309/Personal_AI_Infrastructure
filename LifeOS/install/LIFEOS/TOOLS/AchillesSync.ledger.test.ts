@@ -35,7 +35,11 @@ describe("parseScannerLedger", () => {
     ["a non-object", [1, 2], /line 1: not a JSON object/],
     ["a missing target", { ...finding(), target: undefined }, /line 1: target must be a non-empty string/],
     ["a key that is not target|category|check", finding({ key: "something-else" }), /line 1: key must be "<target>\|<category>\|<check>"/],
-    ["a bad first_seen", finding({ first_seen: "yesterday" }), /line 1: first_seen is not a date/],
+    ["a bad first_seen", finding({ first_seen: "yesterday" }), /line 1: first_seen must be an ISO 8601 date-time with a zone/],
+    ["a year-only first_seen", finding({ first_seen: "2026" }), /line 1: first_seen must be an ISO 8601 date-time with a zone/],
+    ["a loose last_seen", finding({ last_seen: "Dec 1 2026" }), /line 1: last_seen must be an ISO 8601 date-time with a zone/],
+    ["a first_seen with no zone", finding({ first_seen: "2026-12-01T00:00:00" }), /line 1: first_seen must be an ISO 8601 date-time with a zone/],
+    ["a date-only resolved_at", finding({ resolved_at: "2026-12-02" }), /line 1: resolved_at must be null or an ISO 8601 date-time with a zone/],
     ["a fractional seen_count", finding({ seen_count: 1.5 }), /line 1: seen_count must be a whole number/],
     ["no resolved_at", (({ resolved_at: _r, ...rest }) => rest)(finding()), /line 1: resolved_at is missing/],
     ["an unknown resolved_reason", finding({ resolved_at: "2026-12-02T00:00:00Z", resolved_reason: "fixed" as never }), /line 1: resolved_reason must be one of/],
@@ -45,6 +49,11 @@ describe("parseScannerLedger", () => {
 
   test("a repeated key and first_seen names both lines", () => {
     expect(() => parseScannerLedger(jsonl(finding(), finding({ check: "hsts" }), finding()), "ledger.jsonl")).toThrow(/line 3: repeats app\.google\.com\|tls\|cert-expiry first seen 2026-12-01T00:00:00Z from line 1/);
+  });
+
+  test("accepts ISO date-times with an offset or fractional seconds", () => {
+    const out = parseScannerLedger(jsonl(finding({ first_seen: "2026-12-01T00:00:00.123+05:30", last_seen: "2026-12-01T03:00-05:00" })), "ledger.jsonl");
+    expect(out).toHaveLength(1);
   });
 
   test("the same key with a new first_seen is a regression, not a repeat", () => {
@@ -98,10 +107,11 @@ describe("Achilles.ts sync-scanner --dry-run", () => {
     return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
   };
 
-  test("absent ledger: the same message as before and nothing to sync", () => {
-    const r = run(join(dir, "absent.jsonl"));
+  test("absent ledger: nothing to sync, naming both places a scanner can come from", () => {
+    const absent = join(dir, "absent.jsonl");
+    const r = run(absent);
     expect(r.code).toBe(0);
-    expect(r.err).toContain("no scanner configured (~/.config/workflows/config.yaml) — nothing to sync");
+    expect(r.err).toContain(`no scanner configured (~/.config/workflows/config.yaml or the local ledger ${absent}) — nothing to sync`);
     expect(r.out).not.toContain('"dry_run":true,"scanner"');
   });
 

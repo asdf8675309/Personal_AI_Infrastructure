@@ -56,11 +56,12 @@ function answer(workerFindings?: object[]): Out {
 }
 
 describe("workflows-scanner adapter, local ledger", () => {
-  test("no Worker and no ledger: unknown, with the same evidence as before", () => {
+  test("no Worker and no ledger: unknown, naming the ledger path", () => {
     const out = answer();
+    const why = `no scanner Worker configured (~/.config/workflows/config.yaml) and no local ledger (${ledger})`;
     expect(out.answers?.map((a) => [a.question_id, a.verdict, a.evidence])).toEqual([
-      ["SOC-0001", "unknown", "workflows config missing (~/.config/workflows/config.yaml)"],
-      ["SOC-0002", "unknown", "workflows config missing (~/.config/workflows/config.yaml)"],
+      ["SOC-0001", "unknown", why],
+      ["SOC-0002", "unknown", why],
     ]);
   });
 
@@ -93,6 +94,11 @@ describe("workflows-scanner adapter, local ledger", () => {
     const out = answer();
     expect(out.answers).toBeUndefined();
     expect(out.error).toBe(`scanner ledger ${ledger} line 2: seen_count must be a whole number, 0 or more`);
+  });
+
+  test("a ledger with a loose date: answers() rejects naming the file and line", () => {
+    writeFileSync(ledger, jsonl(finding({ first_seen: "Dec 1 2026" })));
+    expect(answer().error).toBe(`scanner ledger ${ledger} line 1: first_seen must be an ISO 8601 date-time with a zone, such as 2026-12-01T00:00:00Z`);
   });
 
   test("a configured Worker wins over the ledger", () => {

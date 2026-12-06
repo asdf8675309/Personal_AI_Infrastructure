@@ -193,7 +193,9 @@ export function scannerSource(cfg: ScannerConfig | null = scannerConfig(), ledge
 }
 
 const RESOLVED_REASONS: readonly string[] = ["pass", "not-applicable", "retired", "tombstoned"];
-const isDate = (v: unknown): boolean => typeof v === "string" && !Number.isNaN(Date.parse(v));
+/** ISO 8601 with a time and a zone. Loose strings ("2026", "Dec 1 2026") would flow into --first-seen and the source ref. */
+const ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+const isDate = (v: unknown): boolean => typeof v === "string" && ISO_DATETIME.test(v) && !Number.isNaN(Date.parse(v));
 
 /** What is wrong with one ledger record, or null when it is a valid ScannerFinding. */
 function ledgerRecordProblem(v: unknown): string | null {
@@ -204,11 +206,11 @@ function ledgerRecordProblem(v: unknown): string | null {
   }
   if (typeof r.evidence !== "string") return "evidence must be a string";
   if (r.key !== `${r.target}|${r.category}|${r.check}`) return `key must be "<target>|<category>|<check>", here "${r.target}|${r.category}|${r.check}"`;
-  if (!isDate(r.first_seen)) return "first_seen is not a date";
-  if (!isDate(r.last_seen)) return "last_seen is not a date";
+  if (!isDate(r.first_seen)) return "first_seen must be an ISO 8601 date-time with a zone, such as 2026-12-01T00:00:00Z";
+  if (!isDate(r.last_seen)) return "last_seen must be an ISO 8601 date-time with a zone, such as 2026-12-01T00:00:00Z";
   if (!Number.isInteger(r.seen_count) || (r.seen_count as number) < 0) return "seen_count must be a whole number, 0 or more";
   if (!("resolved_at" in r)) return "resolved_at is missing (null while the finding is open)";
-  if (r.resolved_at !== null && !isDate(r.resolved_at)) return "resolved_at must be null or a date";
+  if (r.resolved_at !== null && !isDate(r.resolved_at)) return "resolved_at must be null or an ISO 8601 date-time with a zone";
   if (r.resolved_reason !== undefined && !RESOLVED_REASONS.includes(r.resolved_reason as string)) return `resolved_reason must be one of ${RESOLVED_REASONS.join(", ")}`;
   if (r.resolved_note !== undefined && typeof r.resolved_note !== "string") return "resolved_note must be a string";
   return null;
@@ -293,7 +295,7 @@ export async function runSync(opts: { dryRun?: boolean; json?: boolean } = {}): 
   if (exp.code !== 0) report.errors.push(`expire-acceptances: ${(exp.err || exp.out).slice(0, 160)}`);
   else for (const id of (JSON.parse(exp.out || "{}").reopened ?? []) as string[]) report.reopened.push(id);
   const src = scannerSource();
-  if (!src) { log("no scanner configured (~/.config/workflows/config.yaml) — nothing to sync"); console.log(JSON.stringify(report)); return report.errors.length ? 1 : 0; }
+  if (!src) { log(`no scanner configured (~/.config/workflows/config.yaml or the local ledger ${scannerLedgerPath()}) — nothing to sync`); console.log(JSON.stringify(report)); return report.errors.length ? 1 : 0; }
   let findings: ScannerFinding[];
   if (src.kind === "worker") findings = await fetchFindings(src.cfg);
   else {

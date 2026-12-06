@@ -65,7 +65,7 @@ export const workflowsScanner: Adapter = {
     if (!cfg && !existsSync(ledger)) {
       return questions.map((q) => ({
         question_id: q.id, verdict: "unknown" as const,
-        evidence: "workflows config missing (~/.config/workflows/config.yaml)",
+        evidence: `no scanner Worker configured (~/.config/workflows/config.yaml) and no local ledger (${ledger})`,
         computed_from: { touched: [], untouched: ["scanner:/findings"] },
         closer_version: VERSION,
       }));
