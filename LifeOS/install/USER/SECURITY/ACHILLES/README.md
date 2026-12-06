@@ -46,6 +46,13 @@ ThreatModel legs append to it as they find things. Run
 - `status`: open, in_progress, remediated, accepted, false_positive, informational
 - Optional: `description`, `closed_at`, `work_issue` (the linked work-repo issue number), `risk_ref` (a ThreatModel `R-xxx` id), `fix_class` (auto, agent, human)
 
+## Your own scanner
+
+With no scanner Worker configured, Achilles reads findings from
+`scanner-findings.jsonl` in this directory when it exists. Format and
+precedence: `LIFEOS/DOCUMENTATION/Achilles/AchillesSystem.md`, section
+"Bring your own scanner".
+
 ## Optional overrides
 
 `fix-classes.json` maps a `source_ref` prefix to a fix class, for example

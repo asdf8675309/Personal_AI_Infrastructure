@@ -4,19 +4,19 @@
  *
  * Reads GET /findings on the scanner flow worker (Bearer from
  * ~/.config/workflows/config.yaml — same auth path as the Pulse bunker module).
+ * With no Worker configured, reads the local scanner ledger instead when it exists
+ * (AchillesSync.ts; AchillesSystem.md § Bring your own scanner), judged the same way.
  * Never scans anything itself.
  */
 
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
 import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig";
-import { PERSIST_AFTER } from "../../TOOLS/AchillesSync";
+import { loadScannerLedger, PERSIST_AFTER, scannerLedgerPath } from "../../TOOLS/AchillesSync";
 
-const VERSION = "workflows-scanner/1.1.0";
+const VERSION = "workflows-scanner/1.2.0";
 
 export interface Finding {
   key?: string; target?: string; category?: string; check?: string; severity?: string;
@@ -61,7 +61,8 @@ export const workflowsScanner: Adapter = {
 
   async answers(questions: Question[]): Promise<AnswerInput[]> {
     const cfg = fleetConfig();
-    if (!cfg) {
+    const ledger = scannerLedgerPath();
+    if (!cfg && !existsSync(ledger)) {
       return questions.map((q) => ({
         question_id: q.id, verdict: "unknown" as const,
         evidence: "workflows config missing (~/.config/workflows/config.yaml)",
@@ -69,19 +70,26 @@ export const workflowsScanner: Adapter = {
         closer_version: VERSION,
       }));
     }
-    const r = await fetch(`https://${cfg.securityWorker}.${cfg.subdomain}.workers.dev/findings`, {
-      headers: { Authorization: `Bearer ${cfg.token}` },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!r.ok) throw new Error(`scanner /findings HTTP ${r.status}`);
-    const body = (await r.json()) as { findings?: Finding[] } | Finding[];
-    const findings = Array.isArray(body) ? body : (body.findings ?? []);
+    let findings: Finding[];
+    let computed_from: { touched: string[]; untouched: string[] };
+    if (cfg) {
+      const r = await fetch(`https://${cfg.securityWorker}.${cfg.subdomain}.workers.dev/findings`, {
+        headers: { Authorization: `Bearer ${cfg.token}` },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!r.ok) throw new Error(`scanner /findings HTTP ${r.status}`);
+      const body = (await r.json()) as { findings?: Finding[] } | Finding[];
+      findings = Array.isArray(body) ? body : (body.findings ?? []);
+      computed_from = {
+        touched: ["scanner:/findings (curated ∪ discovered targets, 16 categories)"],
+        untouched: ["authenticated app surfaces (outsider-only scan)", "non-HTTP exposure (open ports beyond web)"],
+      };
+    } else {
+      // A malformed ledger throws here with its file and line; Socrates records that as an unknown answer.
+      findings = loadScannerLedger(ledger);
+      computed_from = { touched: [`local scanner ledger (${ledger})`], untouched: ["anything the local scanner does not probe"] };
+    }
     const open = findings.filter((f) => !f.resolved_at);
-
-    const computed_from = {
-      touched: ["scanner:/findings (curated ∪ discovered targets, 16 categories)"],
-      untouched: ["authenticated app surfaces (outsider-only scan)", "non-HTTP exposure (open ports beyond web)"],
-    };
 
     return questions.map((q) => {
       const ref = q.answerer?.ref ?? "open-crit-high";

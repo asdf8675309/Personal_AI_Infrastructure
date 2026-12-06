@@ -1,5 +1,5 @@
 ---
-version: 1.3.9
+version: 1.4.0
 ---
 
 # Achilles — the vulnerability management system
@@ -118,6 +118,54 @@ Idempotent per capture via `source_ref: amber:<id>`.
 - **A private vulnerability-management skill, if installed**: a stack-relevant CVE from its research runs registers
   with `--source vulnmanagement --cve CVE-...`.
 > The Bunker CLI is maintainer-private and not in the public release; run code rows with `bun test ./<path>` and suite rows with `bun skills/Assay/Tools/EvalRunner.ts`.
+
+## Bring your own scanner
+
+The infra-security scanner Worker is maintainer-side and does not ship. An
+install can feed its own scanner's results instead, through a local ledger:
+
+- **Path:** `LIFEOS/USER/SECURITY/ACHILLES/scanner-findings.jsonl` (private USER
+  tree). `ACHILLES_SCANNER_LEDGER_PATH` overrides it.
+- **Precedence:** a Worker configured in `~/.config/workflows/config.yaml` always
+  wins and the file is not read. With no Worker, the file is read when it exists.
+  With neither, nothing changes: `sync-scanner` says "no scanner configured" and
+  SOC-0001 and SOC-0002 stay `unknown`.
+- **Readers:** `AchillesSync.ts` (`bun LIFEOS/TOOLS/Achilles.ts sync-scanner`) and
+  the Socrates `workflows-scanner` adapter. Both apply the rules they apply to
+  Worker findings: registration after `seen_count` reaches 3, no `availability`
+  entries, the resolution mapping above, and the same `workflows:<key>#<first_seen>`
+  source ref.
+- **Format:** JSON Lines, one finding per line, the `ScannerFinding` interface in
+  `LIFEOS/TOOLS/AchillesSync.ts`. Blank lines are ignored. Your scanner rewrites
+  the whole file each run with every finding it tracks, resolved ones included.
+  Each `key` + `first_seen` pair appears once.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `key` | string | `<target>\|<category>\|<check>`, exactly |
+| `target` | string | what was probed, such as `app.google.com` |
+| `category` | string | the check family; `client-secrets` and `sensitive-files` answer SOC-0002, `availability` never registers |
+| `check` | string | the check name |
+| `severity` | string | `critical`, `high`, `medium` or `low`; any other value is skipped and reported |
+| `evidence` | string | what the probe saw |
+| `first_seen`, `last_seen` | ISO date | first and latest failing run |
+| `seen_count` | integer | consecutive failing runs |
+| `resolved_at` | ISO date or `null` | when it stopped failing; `null` while open (required) |
+| `resolved_reason` | optional | `pass`, `tombstoned`, `not-applicable` or `retired`; absent means `pass` |
+| `resolved_note` | optional string | carried into the entry when `tombstoned` |
+
+```json
+{"key":"app.google.com|tls|cert-expiry","target":"app.google.com","category":"tls","check":"cert-expiry","severity":"high","evidence":"certificate expires in 5 days","first_seen":"2026-12-01T00:00:00Z","last_seen":"2026-12-01T03:00:00Z","seen_count":4,"resolved_at":null}
+```
+
+A malformed ledger is an error, never skipped: `sync-scanner` exits 1 and the
+Socrates answer is `unknown`, both naming the file and line. To count the scanner
+in the security audit's coverage, set the `workflows-scanner` finder in
+`USER/SECURITY/AUDIT/finders.json` to `"mode": "run"` with
+`"run": ["bun", "LIFEOS/TOOLS/Achilles.ts", "sync-scanner"]`. The `achilles-sync`
+and `security-audit` workflow definitions are maintainer-side: on a public
+install, schedule `sync-scanner` and `bun LIFEOS/TOOLS/SecurityAudit.ts run`
+yourself.
 
 ## The flowing system (2026-09-15)
 

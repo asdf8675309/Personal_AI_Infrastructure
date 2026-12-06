@@ -28,13 +28,19 @@
  * Config: ~/.config/workflows/config.yaml (subdomain, auth_token, security_worker),
  * the same file the Pulse bunker module reads. Doctrine: LIFEOS/ACHILLES/ISA.md (maintainer-side state of record, not in the release).
  *
- * @version 1.1.7
+ * Bring your own scanner: with no Worker configured, the findings come from the
+ * local ledger LIFEOS/USER/SECURITY/ACHILLES/scanner-findings.jsonl when that file
+ * exists (one ScannerFinding per line). A configured Worker always wins. Contract:
+ * LIFEOS/DOCUMENTATION/Achilles/AchillesSystem.md § Bring your own scanner.
+ *
+ * @version 1.2.0
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { acceptanceEnd, canonicalSourceRef, classifyFix, findBySourceRef, isTuned, loadFixClassOverrides, loadRegistry, SEVERITIES, type AchillesEntry, type FixClass } from "./Achilles";
 import { invariant } from "./Invariant";
+import { getClaudeDir } from "./Paths";
 import { workflowsConfigPath } from "./WorkflowsConfig";
 
 export interface ScannerFinding {
@@ -173,6 +179,71 @@ export async function fetchFindings(cfg: ScannerConfig): Promise<ScannerFinding[
   return d.findings!;
 }
 
+// ---------- local ledger (bring your own scanner) ----------
+
+/** The local findings ledger. ACHILLES_SCANNER_LEDGER_PATH points a test at a scratch file; unset means the live one. */
+export const scannerLedgerPath = (): string => process.env.ACHILLES_SCANNER_LEDGER_PATH || join(getClaudeDir(), "LIFEOS/USER/SECURITY/ACHILLES/scanner-findings.jsonl");
+
+export type ScannerSource = { kind: "worker"; cfg: ScannerConfig } | { kind: "ledger"; path: string };
+
+/** Where findings come from: a configured Worker wins, then the local ledger if the file exists, else nothing. */
+export function scannerSource(cfg: ScannerConfig | null = scannerConfig(), ledger: string = scannerLedgerPath()): ScannerSource | null {
+  if (cfg) return { kind: "worker", cfg };
+  return existsSync(ledger) ? { kind: "ledger", path: ledger } : null;
+}
+
+const RESOLVED_REASONS: readonly string[] = ["pass", "not-applicable", "retired", "tombstoned"];
+const isDate = (v: unknown): boolean => typeof v === "string" && !Number.isNaN(Date.parse(v));
+
+/** What is wrong with one ledger record, or null when it is a valid ScannerFinding. */
+function ledgerRecordProblem(v: unknown): string | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return "not a JSON object";
+  const r = v as Record<string, unknown>;
+  for (const k of ["key", "target", "category", "check", "severity", "first_seen", "last_seen"]) {
+    if (typeof r[k] !== "string" || !r[k]) return `${k} must be a non-empty string`;
+  }
+  if (typeof r.evidence !== "string") return "evidence must be a string";
+  if (r.key !== `${r.target}|${r.category}|${r.check}`) return `key must be "<target>|<category>|<check>", here "${r.target}|${r.category}|${r.check}"`;
+  if (!isDate(r.first_seen)) return "first_seen is not a date";
+  if (!isDate(r.last_seen)) return "last_seen is not a date";
+  if (!Number.isInteger(r.seen_count) || (r.seen_count as number) < 0) return "seen_count must be a whole number, 0 or more";
+  if (!("resolved_at" in r)) return "resolved_at is missing (null while the finding is open)";
+  if (r.resolved_at !== null && !isDate(r.resolved_at)) return "resolved_at must be null or a date";
+  if (r.resolved_reason !== undefined && !RESOLVED_REASONS.includes(r.resolved_reason as string)) return `resolved_reason must be one of ${RESOLVED_REASONS.join(", ")}`;
+  if (r.resolved_note !== undefined && typeof r.resolved_note !== "string") return "resolved_note must be a string";
+  return null;
+}
+
+/** Parses the ledger text. The first bad record throws one error naming the file and line; a bad line is never skipped. */
+export function parseScannerLedger(text: string, path: string): ScannerFinding[] {
+  const out: ScannerFinding[] = [];
+  const lineOf = new Map<string, number>();
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!.trim();
+    if (!raw) continue;
+    const at = `scanner ledger ${path} line ${i + 1}`;
+    let v: unknown;
+    try { v = JSON.parse(raw); } catch (err) { throw new Error(`${at}: not valid JSON (${err instanceof Error ? err.message : String(err)})`); }
+    const problem = ledgerRecordProblem(v);
+    if (problem) throw new Error(`${at}: ${problem}`);
+    const f = v as ScannerFinding;
+    // One record per key and first_seen, as the Worker serves it: a repeat would plan the same entry twice.
+    const ref = sourceRef(f);
+    const earlier = lineOf.get(ref);
+    if (earlier) throw new Error(`${at}: repeats ${f.key} first seen ${f.first_seen} from line ${earlier}`);
+    lineOf.set(ref, i + 1);
+    out.push(f);
+  }
+  return out;
+}
+
+export function loadScannerLedger(path: string = scannerLedgerPath()): ScannerFinding[] {
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch (err) { throw new Error(`scanner ledger ${path}: unreadable (${(err as NodeJS.ErrnoException).code ?? String(err)})`); }
+  return parseScannerLedger(text, path);
+}
+
 // ---------- fix_class backfill (F9 ISC-42) ----------
 
 export interface FixClassBackfill { id: string; to: FixClass }
@@ -191,11 +262,14 @@ function achilles(args: string[]): { code: number; out: string; err: string } {
   return { code: p.exitCode ?? 1, out: p.stdout.toString(), err: p.stderr.toString() };
 }
 
-export function addArgv(f: ScannerFinding, ref: string, reportUrl: string): string[] {
+/** `reportUrl` null means the finding came from the local ledger: no link, and the description names the ledger. */
+export function addArgv(f: ScannerFinding, ref: string, reportUrl: string | null): string[] {
   return [
     "add",
     "--title", `${f.check} on ${f.target}`,
-    "--description", `Workflows infra-security scanner: ${f.category}/${f.check} failing on ${f.target} for ${f.seen_count} consecutive hourly runs since ${f.first_seen}.`,
+    "--description", reportUrl
+      ? `Workflows infra-security scanner: ${f.category}/${f.check} failing on ${f.target} for ${f.seen_count} consecutive hourly runs since ${f.first_seen}.`
+      : `Local scanner ledger: ${f.category}/${f.check} failing on ${f.target} for ${f.seen_count} consecutive runs since ${f.first_seen}.`,
     "--category", "technical",
     "--severity", f.severity,
     "--source", "workflows-scanner",
@@ -203,7 +277,7 @@ export function addArgv(f: ScannerFinding, ref: string, reportUrl: string): stri
     "--affected", f.target,
     "--first-seen", f.first_seen,
     "--evidence", `scanner: ${f.evidence} (seen ${f.seen_count}× since ${f.first_seen})`,
-    "--link", reportUrl,
+    ...(reportUrl ? ["--link", reportUrl] : []),
   ];
 }
 
@@ -218,9 +292,22 @@ export async function runSync(opts: { dryRun?: boolean; json?: boolean } = {}): 
   const exp = achilles(["expire-acceptances", ...(opts.dryRun ? ["--dry-run"] : [])]);
   if (exp.code !== 0) report.errors.push(`expire-acceptances: ${(exp.err || exp.out).slice(0, 160)}`);
   else for (const id of (JSON.parse(exp.out || "{}").reopened ?? []) as string[]) report.reopened.push(id);
-  const cfg = scannerConfig();
-  if (!cfg) { log("no scanner configured (~/.config/workflows/config.yaml) — nothing to sync"); console.log(JSON.stringify(report)); return report.errors.length ? 1 : 0; }
-  const findings = await fetchFindings(cfg);
+  const src = scannerSource();
+  if (!src) { log("no scanner configured (~/.config/workflows/config.yaml) — nothing to sync"); console.log(JSON.stringify(report)); return report.errors.length ? 1 : 0; }
+  let findings: ScannerFinding[];
+  if (src.kind === "worker") findings = await fetchFindings(src.cfg);
+  else {
+    log(`no scanner Worker configured — reading the local ledger ${src.path}`);
+    // A bad ledger fails the run with its file and line, never a stack trace, whichever CLI called runSync.
+    try { findings = loadScannerLedger(src.path); } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(msg);
+      report.errors.push(msg);
+      console.log(JSON.stringify(report));
+      return 1;
+    }
+  }
+  const reportUrl = src.kind === "worker" ? `${src.cfg.url}/findings` : null;
   const plan = planScannerSync(findings, loadRegistry());
   report.skipped = plan.skipped.length;
 
@@ -236,7 +323,7 @@ export async function runSync(opts: { dryRun?: boolean; json?: boolean } = {}): 
     try {
       switch (a.kind) {
         case "add": {
-          const r = achilles(addArgv(a.finding, a.ref, `${cfg.url}/findings`));
+          const r = achilles(addArgv(a.finding, a.ref, reportUrl));
           const id = r.out.match(/"id":"(ACH-\d{4})"/)?.[1];
           if (r.code !== 0 || !id) { report.errors.push(`add ${a.finding.key}: ${(r.err || r.out).slice(0, 160)}`); break; }
           if (/"status":"added"/.test(r.out)) report.added.push(id);
@@ -271,7 +358,7 @@ export async function runSync(opts: { dryRun?: boolean; json?: boolean } = {}): 
 
   if (opts.dryRun) {
     const counts = plan.actions.reduce<Record<string, number>>((m, a) => ((m[a.kind] = (m[a.kind] ?? 0) + 1), m), {});
-    console.log(JSON.stringify({ dry_run: true, findings: findings.length, plan: counts, skipped: plan.skipped.length, ...(opts.json ? { actions: plan.actions, skipped_detail: plan.skipped } : {}) }, null, opts.json ? 2 : 0));
+    console.log(JSON.stringify({ dry_run: true, scanner: src.kind, findings: findings.length, plan: counts, skipped: plan.skipped.length, ...(opts.json ? { actions: plan.actions, skipped_detail: plan.skipped } : {}) }, null, opts.json ? 2 : 0));
     return 0;
   }
   console.log(JSON.stringify(report, null, opts.json ? 2 : 0));
@@ -344,6 +431,8 @@ export function fixedBuildIn(text: string): string | null {
 }
 
 export function installedChromeVersion(): string | null {
+  // plutil is macOS-only; Bun.spawnSync throws when the binary is missing, which would end the whole sync elsewhere.
+  if (!Bun.which("plutil")) return null;
   const p = Bun.spawnSync(["plutil", "-extract", "CFBundleShortVersionString", "raw", "-o", "-", "/Applications/Google Chrome.app/Contents/Info.plist"], { stdout: "pipe", stderr: "pipe" });
   const v = p.stdout.toString().trim();
   return p.exitCode === 0 && /^\d+(\.\d+){3}$/.test(v) ? v : null;
