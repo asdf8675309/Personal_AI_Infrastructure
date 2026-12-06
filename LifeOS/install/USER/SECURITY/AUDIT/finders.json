@@ -1,0 +1,68 @@
+{
+  "_comment": "The SecurityAudit manifest: one finder per Achilles source. Mode run executes the argv during the audit; continuous, manual and unbuilt are reported as skipped with their reason, so coverage counts only what ran. As shipped nothing runs inside the audit, so coverage reads 0% until you switch a finder you use to run. Contract: LIFEOS/DOCUMENTATION/Achilles/AchillesSystem.md (Security audit row). Keys starting with _ are ignored.",
+  "finders": [
+    {
+      "id": "workflows-scanner",
+      "source": "workflows-scanner",
+      "mode": "manual",
+      "reason": "Needs a scanner you bring: a Worker in ~/.config/workflows/config.yaml or the local ledger USER/SECURITY/ACHILLES/scanner-findings.jsonl (AchillesSystem.md, Bring your own scanner). Mirror it with `bun LIFEOS/TOOLS/Achilles.ts sync-scanner`; the hourly achilles-sync workflow is maintainer-side.",
+      "side_effects": ["read", "write", "ticket"]
+    },
+    {
+      "id": "supplychain",
+      "source": "supplychain",
+      "mode": "manual",
+      "reason": "Run `bun LIFEOS/TOOLS/PackageScan.ts --file` by hand. It queries OSV over the network and exits 1 when it finds something, which the audit would report as a failed finder.",
+      "side_effects": ["read", "write"]
+    },
+    {
+      "id": "socrates",
+      "source": "socrates",
+      "mode": "continuous",
+      "reason": "The Socrates router files persisting failures on its own hourly tick once LIFEOS/SOCRATES/InstallSocrates.ts has installed it.",
+      "side_effects": ["read", "write", "ticket"]
+    },
+    {
+      "id": "threatmodel",
+      "source": "threatmodel",
+      "mode": "manual",
+      "reason": "A ThreatModel review registers the concrete weaknesses it finds; run the ThreatModel skill by hand.",
+      "side_effects": ["read", "write"]
+    },
+    {
+      "id": "synapse",
+      "source": "synapse",
+      "mode": "unbuilt",
+      "reason": "The Synapse story-to-finding leg is a maintainer-side Workflows worker, not in the public release.",
+      "side_effects": ["read", "write", "ticket"]
+    },
+    {
+      "id": "pentest",
+      "source": "pentest",
+      "mode": "unbuilt",
+      "reason": "The pentest finder is maintainer-side, not in the public release.",
+      "side_effects": ["read", "write"]
+    },
+    {
+      "id": "atlas",
+      "source": "atlas",
+      "mode": "unbuilt",
+      "reason": "No public Atlas finder files Achilles entries; Atlas only feeds the stack manifest (`Achilles.ts gen-stack`).",
+      "side_effects": ["read", "write"]
+    },
+    {
+      "id": "codesweep",
+      "source": "codesweep",
+      "mode": "unbuilt",
+      "reason": "Bunker code-sweep runs from the maintainer-private Bunker CLI, not in the public release.",
+      "side_effects": ["read", "write"]
+    },
+    {
+      "id": "vulnmanagement",
+      "source": "vulnmanagement",
+      "mode": "unbuilt",
+      "reason": "Comes from a private vulnerability-management skill, if you install one.",
+      "side_effects": ["read", "write"]
+    }
+  ]
+}
