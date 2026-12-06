@@ -1,12 +1,23 @@
 #!/usr/bin/env bun
 /**
  * @version 1.11.0
- * 1.11.0 (2026-12-06, analytics page probe and empty-template inventory are skipped until configured): the page
- * probe runs only when deploy-registration-gate.json names an analytics registry (the same signal as the registry
- * leg). An install that serves assets/analytics.js but has no registry configured therefore no longer gets the page
- * probe; to keep it, configure the registry in deploy-registration-gate.json. The inventory leg is not required when
- * infra-inventory.ts is absent or is still the template with an empty TARGETS array; any other inventory, including
- * a truncated, empty or dynamically built one, is still checked.
+ * 1.11.0 (2026-12-06, page checks declared in `analyticsChecks`, empty-template inventory skipped): the live-page
+ * analytics checks run only from the `analyticsChecks` list in deploy-registration-gate.json; absent or empty runs
+ * none. An install that used the analytics.js probe adds "lifeos-analytics" to keep it (it no longer runs on its own).
+ * Example: `"analyticsChecks": ["lifeos-analytics", "plausible", { "name": "stats", "page": "stats.google.com/t.js" },
+ * { "name": "workers-logs", "configRoots": ["~/Projects/workers"] }]`. Page entries are any-of: "lifeos-analytics"
+ * (an `/analytics.js` script whose SOURCE matches the apex), the script-URL presets "plausible", "google-analytics",
+ * "cloudflare-web-analytics" and "fathom", and custom `{ name, page }` substrings; a custom-domain deploy passes when
+ * one entry matches, otherwise one gap names the domain and why each failed (the PROJECTS.md no-analytics marker skips
+ * page entries). "workers-logs" reads the deploy's wrangler config (wrangler.jsonc, wrangler.json or wrangler.toml)
+ * from the deploy command's `cd` targets, the parent of `--config`/`-c`, the tool call's cwd, then
+ * `<configRoot>/<worker name>` (worker name from the `Uploaded <name> (` output line); logs are on when
+ * `observability.enabled` or `observability.logs.enabled` is true, and logs off is one more gap. No wrangler config
+ * found, or a deploy that cannot be traced, is skipped silently since an install may mix hosts, and it is judged apart
+ * from the page entries. An unknown entry is one gap, never a crash. Each entry resolves to a typed `Check` through
+ * `CHECK_PRESETS`. The analytics registry leg is still gated by its own registry config. The inventory leg is not
+ * required when infra-inventory.ts is absent or is still the template with an empty TARGETS array; any other
+ * inventory, including a truncated, empty or dynamically built one, is still checked.
  * 1.10.0 (2026-10-15, security P1 batch 2 S037): discovery runs as an enforce gate through runGate; a
  * transcript that is missing, not a file, or unparseable is unavailable evidence and holds the stop once
  * (the loop-guard re-stop passes), instead of reading as a turn with no deploys. A record the scan cannot read
@@ -177,8 +188,11 @@ export function resultText(content: unknown): { text: string; readable: boolean 
  * the scan could not see, never a clean record (security P1 batch 2, S037). A bad record is counted
  * on its own and never discards the deploys already found.
  */
-export function scanDeploys(raw: string, sessionId: string): { custom: string[]; workersDev: string[]; lastDeploy: Record<string, string>; unreadable: number } {
+export function scanDeploys(raw: string, sessionId: string): { custom: string[]; workersDev: string[]; lastDeploy: Record<string, string>; unreadable: number; deployOf: Record<string, DeployOrigin> } {
   const lastDeploy: Record<string, string> = {};
+  // Where each custom domain's deploy ran, so the observability check can find its wrangler config.
+  const deployOf: Record<string, DeployOrigin> = {};
+  const origin = new Map<string, DeployOrigin>();
   const calls = new Set<string>();
   const domains = new Set<string>();
   const devHosts = new Set<string>();
@@ -205,7 +219,10 @@ export function scanDeploys(raw: string, sessionId: string): { custom: string[];
         const command = block.input?.command;
         if (typeof command !== "string" || typeof block.id !== "string") continue;
         // cf (Wrangler's replacement, 2026-09-29) and CfEnv.ts pair explicitly; most cf deploys also say "deploy".
-        if (/deploy|wrangler|\b(?:ship|release|publish)\b|(?<![\w.-])cf\s|\bCfEnv\.ts\b/i.test(command)) calls.add(block.id);
+        if (/deploy|wrangler|\b(?:ship|release|publish)\b|(?<![\w.-])cf\s|\bCfEnv\.ts\b/i.test(command)) {
+          calls.add(block.id);
+          origin.set(block.id, { command, cwd: typeof entry.cwd === "string" ? entry.cwd : undefined });
+        }
       }
       if (entry.type !== "user" || block.type !== "tool_result") continue;
       const paired = calls.delete(block.tool_use_id);
@@ -228,11 +245,232 @@ export function scanDeploys(raw: string, sessionId: string): { custom: string[];
         const url = line.match(/^[ \t]{2,}https:\/\/([a-z0-9][a-z0-9-]*\.[a-z0-9-]+\.workers\.dev)\/?[ \t]*$/i);
         if (url) dev.push(url[1].toLowerCase());
       }
-      for (const d of custom) { domains.add(d); lastDeploy[d] = String(block.tool_use_id).replace(/[:\n]/g, "_"); }
+      const workerName = lines.map((l) => unbox(l).match(/^\s*Uploaded ([a-z0-9][a-z0-9_-]*) \(/i)?.[1]).find(Boolean);
+      const o: DeployOrigin = { ...(origin.get(block.tool_use_id) ?? { command: "" }), ...(workerName ? { worker: workerName } : {}) };
+      for (const d of custom) { domains.add(d); lastDeploy[d] = String(block.tool_use_id).replace(/[:\n]/g, "_"); deployOf[d] = o; }
       if (!custom.length) for (const d of dev) devHosts.add(d);
     }
   }
-  return { custom: [...domains], workersDev: [...devHosts], lastDeploy, unreadable };
+  return { custom: [...domains], workersDev: [...devHosts], lastDeploy, unreadable, deployOf };
+}
+
+export interface DeployOrigin { command: string; cwd?: string; worker?: string }
+
+/** JSONC to JSON: drops // and block comments outside strings, and trailing commas. */
+export function stripJsonc(src: string): string {
+  let out = "";
+  let inStr = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (inStr) {
+      out += c;
+      if (c === "\\") { out += src[++i] ?? ""; continue; }
+      if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; out += c; continue; }
+    if (c === "/" && src[i + 1] === "/") { while (i < src.length && src[i] !== "\n") i++; out += "\n"; continue; }
+    if (c === "/" && src[i + 1] === "*") { i += 2; while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++; i++; continue; }
+    out += c;
+  }
+  return out.replace(/,(\s*[}\]])/g, "$1");
+}
+
+/** A wrangler config's worker name and whether Workers Logs are on (`observability.enabled` or `observability.logs.enabled`). null = unparseable. */
+export function wranglerObservability(src: string, toml: boolean): { name: string | null; logsOn: boolean } | null {
+  if (toml) {
+    const name = src.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1] ?? null;
+    const section = (h: string) => src.match(new RegExp(`^\\s*\\[${h.replace(".", "\\.")}\\]([\\s\\S]*?)(?=^\\s*\\[|$(?![\\s\\S]))`, "m"))?.[1] ?? "";
+    const on = (body: string) => /^\s*enabled\s*=\s*true\b/m.test(body);
+    const inline = /^\s*observability\s*=\s*\{[^}]*\benabled\s*=\s*true\b/m.test(src);
+    return { name, logsOn: inline || on(section("observability")) || on(section("observability.logs")) };
+  }
+  try {
+    const cfg = JSON.parse(stripJsonc(src)) as { name?: unknown; observability?: { enabled?: unknown; logs?: { enabled?: unknown } } };
+    const o = cfg.observability;
+    return { name: typeof cfg.name === "string" ? cfg.name : null, logsOn: o?.enabled === true || o?.logs?.enabled === true };
+  } catch { return null; }
+}
+
+const WRANGLER_FILES = ["wrangler.jsonc", "wrangler.json", "wrangler.toml"];
+
+/** Per-host cache of the live page's script srcs, so several substring entries cost one fetch. */
+export type PageScriptCache = Map<string, Promise<string[] | null>>;
+
+/**
+ * A page check: [] = the page passes, a list = why it does not, null = the page could not be read.
+ */
+export type PageCheck = (host: string, fetcher: typeof fetch, scripts: PageScriptCache) => Promise<string[] | null>;
+
+/** A declared check resolved to a typed entry. Add a kind here, then a branch in analyticsChecksGaps. */
+export type Check =
+  | { kind: "page"; name: string; expects: string; run: PageCheck }
+  | { kind: "wrangler-logs"; name: string; configRoots: string[] };
+
+/** A page check that passes when some script src on the live page contains `needle` (case-insensitive). */
+export function substringPageCheck(name: string, needle: string): Check {
+  return {
+    kind: "page", name, expects: needle,
+    run: async (host, fetcher, scripts) => {
+      if (!scripts.has(host)) scripts.set(host, probePageScripts(host, fetcher));
+      const srcs = await scripts.get(host)!;
+      if (srcs === null) return null;
+      return srcs.some((s) => s.toLowerCase().includes(needle.toLowerCase())) ? [] : [`no script src contains ${needle}`];
+    },
+  };
+}
+
+/** The maintainer's analytics.js probe, unchanged: an `/analytics.js` script whose SOURCE matches the apex. */
+const lifeosAnalyticsCheck: Check = {
+  kind: "page", name: "lifeos-analytics", expects: `assets/analytics.js with SOURCE = <apex>`,
+  run: async (host, fetcher) => {
+    const probe = await probeAnalytics(host, fetcher);
+    if (!probe) return null;
+    const gaps = analyticsGaps(probe);
+    return gaps.length ? [`${gaps.join("; ")} (ship assets/analytics.js with SOURCE = "${host.replace(/^www\./, "")}")`] : [];
+  },
+};
+
+/**
+ * The named entries of `analyticsChecks`. A new provider is one more row here; a new kind of check is a new `Check`
+ * member plus its branch in analyticsChecksGaps. `entry` is the object form of the list item, or null for a bare name.
+ */
+export const CHECK_PRESETS: Record<string, (entry: Record<string, unknown> | null) => Check> = {
+  "lifeos-analytics": () => lifeosAnalyticsCheck,
+  "workers-logs": (entry) => ({
+    kind: "wrangler-logs", name: "workers-logs",
+    configRoots: Array.isArray(entry?.configRoots) ? (entry!.configRoots as unknown[]).filter((r): r is string => typeof r === "string" && !!r.trim()) : [],
+  }),
+  "plausible": () => substringPageCheck("plausible", "plausible.io/js/"),
+  "google-analytics": () => substringPageCheck("google-analytics", "googletagmanager.com/gtag/js"),
+  "cloudflare-web-analytics": () => substringPageCheck("cloudflare-web-analytics", "static.cloudflareinsights.com/beacon"),
+  "fathom": () => substringPageCheck("fathom", "cdn.usefathom.com/script.js"),
+};
+
+/**
+ * `analyticsChecks` in the gate config: a list whose entries are a preset name ("lifeos-analytics", "workers-logs",
+ * "plausible", "google-analytics", "cloudflare-web-analytics", "fathom"), the object form of one (`{ name:
+ * "workers-logs", configRoots: [dir, ...] }`, a root may start with `~/`), or a custom page entry `{ name, page:
+ * "<script-URL substring>" }`. Absent or empty means no check runs; an install that used the analytics.js probe adds
+ * "lifeos-analytics". An entry that names nothing known lands in `unknown`, never a throw.
+ */
+export function parseAnalyticsChecks(source: string | null): { checks: Check[]; unknown: string[] } {
+  const out: { checks: Check[]; unknown: string[] } = { checks: [], unknown: [] };
+  let list: unknown;
+  try { list = source === null ? undefined : JSON.parse(source)?.analyticsChecks; } catch { return out; }
+  if (list === undefined) return out;
+  if (!Array.isArray(list)) { out.unknown.push("analyticsChecks (not a list)"); return out; }
+  for (const entry of list) {
+    const obj = entry && typeof entry === "object" && !Array.isArray(entry) ? entry as Record<string, unknown> : null;
+    const name = typeof entry === "string" ? entry : typeof obj?.name === "string" ? obj.name : null;
+    if (obj && typeof obj.page === "string" && obj.page.trim() && name?.trim()) {
+      out.checks.push(substringPageCheck(name, obj.page.trim()));
+    } else if (name !== null && Object.prototype.hasOwnProperty.call(CHECK_PRESETS, name)) {
+      out.checks.push(CHECK_PRESETS[name](obj));
+    } else {
+      out.unknown.push(String(name ?? JSON.stringify(entry)).slice(0, 60));
+    }
+  }
+  return out;
+}
+
+/**
+ * Directories to look in for the deploy's wrangler config, in order: `cd` targets in the command, the parent of
+ * `--config`/`-c`, the tool cwd, then `<root>/<worker>` for each configured root (only when the worker name is known).
+ */
+export function configSearchDirs(o: DeployOrigin, configRoots: string[] = [], home = homedir()): string[] {
+  const dirs: string[] = [];
+  const expand = (p: string) => (p.startsWith("~/") ? join(home, p.slice(2)) : p);
+  for (const m of o.command.matchAll(/(?:^|[;&|]\s*)cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
+    const p = expand(m[1].replace(/^["']|["']$/g, ""));
+    dirs.push(p.startsWith("/") ? p : join(o.cwd ?? home, p));
+  }
+  for (const m of o.command.matchAll(/(?<![\w-])(?:--config|-c)[ =]("[^"]+"|'[^']+'|\S+)/g)) {
+    const p = expand(m[1].replace(/^["']|["']$/g, ""));
+    dirs.push(join(p.startsWith("/") ? p : join(o.cwd ?? home, p), ".."));
+  }
+  if (o.cwd) dirs.push(o.cwd);
+  if (o.worker) for (const root of configRoots) dirs.push(join(expand(root), o.worker));
+  return dirs;
+}
+
+/**
+ * The observability gap for one Workers deploy, or null when Workers Logs are on. No wrangler config found (or a
+ * deploy that cannot be traced) means this is not a Workers deploy as far as the gate can tell: null, no gap.
+ */
+export function observabilityGap(
+  o: DeployOrigin | undefined,
+  configRoots: string[] = [],
+  read: (path: string, encoding: "utf-8") => string = readFileSync,
+  exists: (path: string) => boolean = existsSync,
+  home = homedir(),
+): string | null {
+  const fix = `set "observability": { "enabled": true } in the wrangler config and redeploy`;
+  if (!o) return null;
+  for (const dir of configSearchDirs(o, configRoots, home)) {
+    for (const f of WRANGLER_FILES) {
+      const p = join(dir, f);
+      if (!exists(p)) continue;
+      let parsed: ReturnType<typeof wranglerObservability>;
+      try { parsed = wranglerObservability(String(read(p, "utf-8")), f.endsWith(".toml")); } catch { continue; }
+      if (!parsed) continue;
+      if (o.worker && parsed.name !== null && parsed.name !== o.worker) continue;
+      return parsed.logsOn ? null : `Workers observability — worker "${o.worker ?? "unknown"}": ${p} has Workers Logs off; ${fix}`;
+    }
+  }
+  return null;
+}
+
+/** The script `src` values of the live page at `https://<domain>/`, or null when the page could not be read. */
+export async function probePageScripts(domain: string, fetcher: typeof fetch = PROBE_FETCH): Promise<string[] | null> {
+  try {
+    const page = await fetchAnalyticsUrl(new URL(`https://${domain}/`), domain, fetcher);
+    if (!page) return null;
+    const html = (await readTextCapped(page.response)).replace(/<!--[\s\S]*?-->/g, "");
+    const srcs: string[] = [];
+    for (const tag of html.matchAll(/<script\b[^>]*>/gi)) {
+      const src = tag[0].match(/(?:^|\s)src\s*=\s*(["'])(.*?)\1/i)?.[2];
+      if (src !== undefined) srcs.push(src);
+    }
+    return srcs;
+  } catch { return null; }
+}
+
+/** Gaps from the declared `analyticsChecks` for one custom-domain deploy; empty when nothing is declared. */
+export async function analyticsChecksGaps(
+  host: string,
+  origin: DeployOrigin | undefined,
+  projects: string,
+  declared: { checks: Check[]; unknown: string[] },
+  fetcher: typeof fetch = PROBE_FETCH,
+  home = homedir(),
+): Promise<string[]> {
+  const missing: string[] = [];
+  if (declared.unknown.length)
+    missing.push(`analytics — deploy-registration-gate.json analyticsChecks names an unknown check: ${declared.unknown.join(", ")} (known: ${Object.keys(CHECK_PRESETS).join(", ")}, or { name, page })`);
+  const pageChecks: Extract<Check, { kind: "page" }>[] = [];
+  for (const check of declared.checks) {
+    if (check.kind === "page") pageChecks.push(check);
+    else if (check.kind === "wrangler-logs") {
+      const gap = observabilityGap(origin, check.configRoots, readFileSync, existsSync, home);
+      if (gap) missing.push(gap);
+    }
+  }
+  // Page entries are any-of: sites may use different trackers, so one passing entry satisfies the page.
+  if (pageChecks.length && !analyticsOptedOut(projects, host.replace(/^www\./, ""))) {
+    const scripts: PageScriptCache = new Map();
+    const results = await Promise.all(pageChecks.map(async (c) => ({ c, why: await c.run(host, fetcher, scripts) })));
+    if (!results.some((r) => r.why !== null && r.why.length === 0)) {
+      const failed = results.filter((r) => r.why !== null);
+      if (failed.length === 0) {
+        // A probe that could not read the page proves nothing, so it is a gap, not a pass.
+        missing.push(`analytics — probe could not read https://${host}/ (unreachable, non-2xx, or redirected off-host); fix the page, or mark the PROJECTS.md domain cell no-analytics if this host serves no pages`);
+      } else {
+        missing.push(`analytics — https://${host}/ passes none of the declared page checks (${failed.map((r) => `${r.c.name}: ${r.why!.join("; ")}`).join(" | ")})`);
+      }
+    }
+  }
+  return missing;
 }
 
 /**
@@ -813,17 +1051,16 @@ export function analyticsRegistryGaps(apex: string, files: AnalyticsRegistryFile
 }
 
 export interface AnalyticsLeg {
-  /** analyticsRegistryConfigured(): false skips the whole leg (page probe and registry), the shipped state. */
+  /** analyticsRegistryConfigured(): false skips the registry leg, the shipped state. */
   configured: boolean;
   registryFiles: AnalyticsRegistryFile[] | null;
   registryUnavailable: string | null;
 }
 
 /**
- * Reads the gate config into the analytics leg. The page probe rides on the same signal as the registry: no
- * registry configured means analytics is not set up on this install. Not configured skips the leg; configured but
- * unusable is a gap (2026-10-13 audit, finding 23). A config that exists but cannot be read cannot say it is
- * unconfigured, so it counts as configured.
+ * Reads the gate config into the analytics registry leg. Not configured skips the leg; configured but unusable is a
+ * gap (2026-10-13 audit, finding 23). A config that exists but cannot be read cannot say it is unconfigured, so it
+ * counts as configured. The page checks are separate: they run only from `analyticsChecks`.
  */
 export function loadAnalyticsLeg(projects: string, configPath = REGISTRY_CONFIG, home = homedir()): AnalyticsLeg {
   const leg: AnalyticsLeg = { configured: false, registryFiles: null, registryUnavailable: null };
@@ -845,25 +1082,11 @@ export function loadAnalyticsLeg(projects: string, configPath = REGISTRY_CONFIG,
   return leg;
 }
 
-/** Both analytics checks for one deployed host; empty when the leg is skipped (not configured, or opted out in PROJECTS.md). */
-export async function analyticsLegGaps(
-  host: string,
-  projects: string,
-  leg: AnalyticsLeg,
-  fetcher: typeof fetch = PROBE_FETCH,
-): Promise<string[]> {
+/** The registry check for one deployed host; empty when no registry is configured or the host opted out in PROJECTS.md. */
+export function analyticsRegistryLegGaps(host: string, projects: string, leg: AnalyticsLeg): string[] {
   const apex = host.replace(/^www\./, "");
   if (!leg.configured || analyticsOptedOut(projects, apex)) return [];
   const missing: string[] = [];
-  const analytics = await probeAnalytics(host, fetcher);
-  if (analytics) {
-    const aGaps = analyticsGaps(analytics);
-    if (aGaps.length)
-      missing.push(`analytics — ${aGaps.join("; ")} (ship assets/analytics.js with SOURCE = "${apex}")`);
-  } else {
-    // A probe that could not read the page proves nothing, so it is a gap, not a pass.
-    missing.push(`analytics — probe could not read https://${host}/ (unreachable, non-2xx, or redirected off-host); fix the page, or mark the PROJECTS.md domain cell no-analytics if this host serves no pages`);
-  }
   if (leg.registryUnavailable) missing.push(`Analytics registries could not be checked: ${leg.registryUnavailable}`);
   const registryGaps = analyticsRegistryGaps(apex, leg.registryFiles);
   if (registryGaps.length) missing.push(`Analytics registries missing "${apex}": ${registryGaps.join(", ")} (then redeploy the analytics registry)`);
@@ -915,7 +1138,7 @@ export async function run(
   });
   if (found.status === "failed") return hold();
   try {
-    const { t, custom: domains, workersDev, lastDeploy } = found.value;
+    const { t, custom: domains, workersDev, lastDeploy, deployOf } = found.value;
     if (domains.length === 0 && workersDev.length === 0) return hold();
     detected = [...domains, ...workersDev];
 
@@ -923,6 +1146,10 @@ export async function run(
     // Optional customization: absent file → check not required on this install.
     const inventory = readInventory(INVENTORY_TS);
     const analyticsLeg = loadAnalyticsLeg(projects);
+    // Declared `analyticsChecks`; absent, empty or an unreadable config declares none.
+    let gateConfigRaw: string | null = null;
+    try { gateConfigRaw = existsSync(REGISTRY_CONFIG) ? readFileSync(REGISTRY_CONFIG, "utf-8") : null; } catch { /* none declared */ }
+    const analyticsChecks = parseAnalyticsChecks(gateConfigRaw);
     const seen = blockedSet();
     const sid = (input as { session_id?: string }).session_id ?? "s";
     // 2026-10-09 (rule-enforcer audit): state is keyed per TURN, not per session. A host with
@@ -940,7 +1167,8 @@ export async function run(
       const fp = `${sid}:${turn}:${d}`;
       if (seen.has(fp)) continue;
       const missing: string[] = registrationGaps(d, projects, inventory, bunkerConfigsOnce());
-      missing.push(...await analyticsLegGaps(d, projects, analyticsLeg));
+      missing.push(...analyticsRegistryLegGaps(d, projects, analyticsLeg));
+      missing.push(...await analyticsChecksGaps(d, deployOf[d], projects, analyticsChecks));
 
       if (existsSync(SWEEP_TOOL)) {
         const gaps = await hardeningGapsWithRetry(d);
