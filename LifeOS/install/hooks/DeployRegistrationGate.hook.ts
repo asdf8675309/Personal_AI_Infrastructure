@@ -12,9 +12,16 @@
  * page entries). "workers-logs" reads the deploy's wrangler config (wrangler.jsonc, wrangler.json or wrangler.toml)
  * from the deploy command's `cd` targets, the parent of `--config`/`-c`, the tool call's cwd, then
  * `<configRoot>/<worker name>` (worker name from the `Uploaded <name> (` output line); logs are on when
- * `observability.enabled` or `observability.logs.enabled` is true, and logs off is one more gap. No wrangler config
- * found, or a deploy that cannot be traced, is skipped silently since an install may mix hosts, and it is judged apart
- * from the page entries. An unknown entry is one gap, never a crash. Each entry resolves to a typed `Check` through
+ * `observability.enabled` or `observability.logs.enabled` is true, and logs off is one more gap. Only the top-level
+ * `observability` is read; `env.*` overrides are ignored. A config that is found but cannot be parsed is a "could not
+ * parse" gap. No wrangler config found, or a deploy that cannot be traced, is skipped silently since an install may mix
+ * hosts. `~`, `~/x` and `$HOME/x` expand in cd targets and roots, and a relative root is taken from the home
+ * directory. workers-logs runs for workers.dev deploys as well as custom domains and is judged apart from the page
+ * entries. Two deploys in one command each keep their own worker name (the nearest preceding `Uploaded` line); their
+ * cd targets are used only when each deploy statement carries its own, otherwise just the name is used with the
+ * roots. Substring page entries share one page fetch; lifeos-analytics makes its own requests. When only the
+ * analytics or logs checks fail, the block text says so instead of "UNREGISTERED PUBLIC DEPLOY". An unknown entry is
+ * one gap, never a crash. Each entry resolves to a typed `Check` through
  * `CHECK_PRESETS`. The analytics registry leg is still gated by its own registry config. The inventory leg is not
  * required when infra-inventory.ts is absent or is still the template with an empty TARGETS array; any other
  * inventory, including a truncated, empty or dynamically built one, is still checked.
@@ -50,7 +57,7 @@
  * the same as plain output (1.5.0, 2026-10-06). USER/CONFIG/deploy-registration-gate.json configures
  * the optional analytics registry leg (absent means not required). Registry
  * literals exclude comments and must sit inside the configured object, if any.
- * A domain-field no-analytics marker skips both analytics legs. Probes have
+ * A domain-field no-analytics marker skips the registry check and the page entries of analyticsChecks. Probes have
  * deadlines; edge misses retry once. Internal errors with a detected deploy hold the Stop once;
  * probe errors are gaps. Blocks once per host per turn, only after successful state
  * persistence. Compiled observability
@@ -62,7 +69,7 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "fs";
 import { runGate } from "./lib/gate-run";
-import { join } from "path";
+import { isAbsolute, join } from "path";
 import { homedir } from "os";
 import { readHookInput, parseTranscriptFromInput } from "./lib/hook-io";
 import { getClaudeDir, lifeosPath } from "./lib/paths";
@@ -219,7 +226,7 @@ export function scanDeploys(raw: string, sessionId: string): { custom: string[];
         const command = block.input?.command;
         if (typeof command !== "string" || typeof block.id !== "string") continue;
         // cf (Wrangler's replacement, 2026-09-29) and CfEnv.ts pair explicitly; most cf deploys also say "deploy".
-        if (/deploy|wrangler|\b(?:ship|release|publish)\b|(?<![\w.-])cf\s|\bCfEnv\.ts\b/i.test(command)) {
+        if (DEPLOY_CALL.test(command)) {
           calls.add(block.id);
           origin.set(block.id, { command, cwd: typeof entry.cwd === "string" ? entry.cwd : undefined });
         }
@@ -237,24 +244,59 @@ export function scanDeploys(raw: string, sessionId: string): { custom: string[];
       const lines: string[] = output.text.split(/\r?\n/);
       const deployedAt = lines.findIndex((line) => /^(?:[ \t]*│[ \t]*)?Deployed .+ triggers \(\d+(?:\.\d+)? sec\)\s*$/.test(line));
       if (deployedAt < 0) continue;
-      const custom: string[] = [];
-      const dev: string[] = [];
-      for (const line of lines.slice(deployedAt + 1).map(unbox)) {
+      // One group per `Uploaded <name> (` line: a host belongs to the nearest preceding one, so two deploys in one
+      // command each keep their own worker. Group 0 holds hosts printed before any Uploaded line.
+      const workers: string[] = [];
+      const groups: { custom: string[]; dev: string[] }[] = [{ custom: [], dev: [] }];
+      lines.forEach((raw, idx) => {
+        const line = unbox(raw);
+        const uploaded = line.match(/^\s*Uploaded ([a-z0-9][a-z0-9_-]*) \(/i)?.[1];
+        if (uploaded) { workers.push(uploaded); groups.push({ custom: [], dev: [] }); }
+        if (idx <= deployedAt) return;
+        const group = groups[groups.length - 1];
         const match = line.match(/^[ \t]{2,}([a-z0-9][a-z0-9.-]+\.[a-z]{2,})[ \t]+\(custom domain(?: - zone (?:id|name): [^)]+)?\)[ \t]*$/i);
-        if (match) custom.push(match[1].toLowerCase());
+        if (match) group.custom.push(match[1].toLowerCase());
         const url = line.match(/^[ \t]{2,}https:\/\/([a-z0-9][a-z0-9-]*\.[a-z0-9-]+\.workers\.dev)\/?[ \t]*$/i);
-        if (url) dev.push(url[1].toLowerCase());
-      }
-      const workerName = lines.map((l) => unbox(l).match(/^\s*Uploaded ([a-z0-9][a-z0-9_-]*) \(/i)?.[1]).find(Boolean);
-      const o: DeployOrigin = { ...(origin.get(block.tool_use_id) ?? { command: "" }), ...(workerName ? { worker: workerName } : {}) };
-      for (const d of custom) { domains.add(d); lastDeploy[d] = String(block.tool_use_id).replace(/[:\n]/g, "_"); deployOf[d] = o; }
-      if (!custom.length) for (const d of dev) devHosts.add(d);
+        if (url) group.dev.push(url[1].toLowerCase());
+      });
+      const base = origin.get(block.tool_use_id) ?? { command: "" };
+      const origins = deployOrigins(base, workers);
+      groups.forEach((g, gi) => {
+        const o = gi === 0 ? base : origins[gi - 1];
+        for (const d of g.custom) { domains.add(d); lastDeploy[d] = String(block.tool_use_id).replace(/[:\n]/g, "_"); deployOf[d] = o; }
+        // A worker with a custom domain is gated on that domain; its workers.dev twin is the scanner's.
+        if (!g.custom.length) for (const d of g.dev) { devHosts.add(d); deployOf[d] = o; }
+      });
     }
   }
   return { custom: [...domains], workersDev: [...devHosts], lastDeploy, unreadable, deployOf };
 }
 
 export interface DeployOrigin { command: string; cwd?: string; worker?: string }
+
+/** A shell command that may deploy: cf (Wrangler's replacement, 2026-09-29) and CfEnv.ts pair explicitly; most cf deploys also say "deploy". */
+const DEPLOY_CALL = /deploy|wrangler|\b(?:ship|release|publish)\b|(?<![\w.-])cf\s|\bCfEnv\.ts\b/i;
+
+/**
+ * One origin per `Uploaded <name> (` line of a deploy output. One deploy keeps the whole command, its cd targets
+ * included. Several deploys in one command are matched to the command's deploy statements (split on `;`, newline and
+ * `||`) only when the counts agree and the statement carries its own `cd` (or no earlier statement changed directory);
+ * anything else keeps just the worker name, which still finds a config under a configured root, rather than guessing
+ * which directory a deploy ran in.
+ */
+export function deployOrigins(base: DeployOrigin, workers: string[]): DeployOrigin[] {
+  if (workers.length <= 1) return workers.map((worker) => ({ ...base, worker }));
+  const nameOnly = workers.map((worker): DeployOrigin => ({ command: "", worker }));
+  const statements = base.command.split(/;|\n|\|\|/).map((s) => s.trim()).filter(Boolean);
+  const deploys = statements.map((s, i) => ({ s, i })).filter(({ s }) => DEPLOY_CALL.test(s));
+  if (deploys.length !== workers.length) return nameOnly;
+  const hasCd = (s: string) => /(?:^|&&\s*)cd\s/.test(s);
+  return workers.map((worker, k) => {
+    const { s, i } = deploys[k];
+    const dirChangedEarlier = statements.slice(0, i).some(hasCd);
+    return hasCd(s) || !dirChangedEarlier ? { command: s, cwd: base.cwd, worker } : nameOnly[k];
+  });
+}
 
 /** JSONC to JSON: drops // and block comments outside strings, and trailing commas. */
 export function stripJsonc(src: string): string {
@@ -276,19 +318,186 @@ export function stripJsonc(src: string): string {
   return out.replace(/,(\s*[}\]])/g, "$1");
 }
 
-/** A wrangler config's worker name and whether Workers Logs are on (`observability.enabled` or `observability.logs.enabled`). null = unparseable. */
-export function wranglerObservability(src: string, toml: boolean): { name: string | null; logsOn: boolean } | null {
-  if (toml) {
-    const name = src.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1] ?? null;
-    const section = (h: string) => src.match(new RegExp(`^\\s*\\[${h.replace(".", "\\.")}\\]([\\s\\S]*?)(?=^\\s*\\[|$(?![\\s\\S]))`, "m"))?.[1] ?? "";
-    const on = (body: string) => /^\s*enabled\s*=\s*true\b/m.test(body);
-    const inline = /^\s*observability\s*=\s*\{[^}]*\benabled\s*=\s*true\b/m.test(src);
-    return { name, logsOn: inline || on(section("observability")) || on(section("observability.logs")) };
+const KEY_SEP = "\u0000";
+
+/** A dotted TOML key or table path split into its parts, quoted parts unquoted. null = malformed. */
+function tomlPath(text: string): string[] | null {
+  const parts: string[] = [];
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    while (text[i] === " " || text[i] === "\t") i++;
+    let part = "";
+    if (text[i] === '"' || text[i] === "'") {
+      const q = text[i++];
+      while (i < n && text[i] !== q) { if (q === '"' && text[i] === "\\") i++; part += text[i++] ?? ""; }
+      if (text[i] !== q) return null;
+      i++;
+    } else {
+      while (i < n && /[A-Za-z0-9_-]/.test(text[i])) part += text[i++];
+      if (!part) return null;
+    }
+    parts.push(part);
+    while (text[i] === " " || text[i] === "\t") i++;
+    if (i >= n) break;
+    if (text[i] !== ".") return null;
+    i++;
   }
+  return parts.length ? parts : null;
+}
+
+/** Index of the first `=` outside quotes in `s` (up to a newline), or -1. */
+function tomlEquals(s: string): number {
+  let q: string | null = null;
+  for (let i = 0; i < s.length && s[i] !== "\n"; i++) {
+    const c = s[i];
+    if (q) { if (c === "\\" && q === '"') i++; else if (c === q) q = null; }
+    else if (c === '"' || c === "'") q = c;
+    else if (c === "=") return i;
+  }
+  return -1;
+}
+
+/** One TOML value from `start`: its text with comments dropped (it may span lines inside brackets, braces or multi-line strings), and the index after it. Throws on a malformed value. */
+function tomlValue(src: string, start: number): { text: string; end: number } {
+  let i = start;
+  let depth = 0;
+  let out = "";
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    if (c === "\n" && depth === 0) break;
+    if (c === "#") { while (i < n && src[i] !== "\n") i++; continue; }
+    if (c === '"' || c === "'") {
+      const close = src.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+      let j = i + close.length;
+      for (;;) {
+        if (j >= n) throw new Error("unterminated string");
+        if (c === '"' && src[j] === "\\") { j += 2; continue; }
+        if (close.length === 1 && src[j] === "\n") throw new Error("unterminated string");
+        if (src.startsWith(close, j)) break;
+        j++;
+      }
+      out += src.slice(i, j + close.length);
+      i = j + close.length;
+      continue;
+    }
+    if (c === "[" || c === "{") depth++;
+    if (c === "]" || c === "}") depth--;
+    out += c;
+    i++;
+  }
+  if (depth !== 0) throw new Error("unbalanced brackets");
+  return { text: out.trim(), end: i };
+}
+
+/** The top-level comma-separated items of an inline table's body. */
+function tomlSplitTop(s: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let q: string | null = null;
+  let cur = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) { cur += c; if (c === "\\" && q === '"') cur += s[++i] ?? ""; else if (c === q) q = null; continue; }
+    if (c === '"' || c === "'") { q = c; cur += c; continue; }
+    if (c === "[" || c === "{") depth++;
+    if (c === "]" || c === "}") depth--;
+    if (c === "," && depth === 0) { out.push(cur); cur = ""; continue; }
+    cur += c;
+  }
+  if (cur.trim()) out.push(cur);
+  return out;
+}
+
+/** True when an inline table sets `enabled = true` (for `observability`, also under a nested `logs`). */
+function tomlInlineEnabled(text: string, isObservability: boolean): boolean {
+  if (!text.startsWith("{") || !text.endsWith("}")) return false;
+  for (const pair of tomlSplitTop(text.slice(1, -1))) {
+    const eq = tomlEquals(pair);
+    if (eq < 0) continue;
+    const key = tomlPath(pair.slice(0, eq));
+    const value = pair.slice(eq + 1).trim();
+    if (!key) continue;
+    const k = key.join(KEY_SEP);
+    if (k === "enabled" && value === "true") return true;
+    if (isObservability && k === ["logs", "enabled"].join(KEY_SEP) && value === "true") return true;
+    if (isObservability && k === "logs" && tomlInlineEnabled(value, false)) return true;
+  }
+  return false;
+}
+
+/**
+ * Reads a wrangler.toml's root `name` and whether Workers Logs are on, tracking the current table header so a key
+ * only counts where TOML puts it: `observability.enabled` / `observability.logs.enabled` as root dotted keys, under
+ * `[observability]` / `[observability.logs]`, or in an inline table. Keys under `[env.*]`, `[[services]]` and any
+ * other table never count as top level. null = could not parse.
+ */
+function tomlObservability(src: string): { name: string | null; logsOn: boolean } | null {
   try {
-    const cfg = JSON.parse(stripJsonc(src)) as { name?: unknown; observability?: { enabled?: unknown; logs?: { enabled?: unknown } } };
-    const o = cfg.observability;
-    return { name: typeof cfg.name === "string" ? cfg.name : null, logsOn: o?.enabled === true || o?.logs?.enabled === true };
+    let table: string[] = [];
+    let name: string | null = null;
+    let logsOn = false;
+    let i = 0;
+    const n = src.length;
+    const is = (p: string[], ...want: string[]) => p.join(KEY_SEP) === want.join(KEY_SEP);
+    while (i < n) {
+      const c = src[i];
+      if (c === "\n" || c === "\r" || c === " " || c === "\t") { i++; continue; }
+      if (c === "#") { while (i < n && src[i] !== "\n") i++; continue; }
+      if (c === "[") {
+        const array = src[i + 1] === "[";
+        const from = i + (array ? 2 : 1);
+        let q: string | null = null;
+        let k = from;
+        for (; k < n && src[k] !== "\n"; k++) {
+          const ch = src[k];
+          if (q) { if (ch === "\\" && q === '"') k++; else if (ch === q) q = null; }
+          else if (ch === '"' || ch === "'") q = ch;
+          else if (ch === "]") break;
+        }
+        if (src[k] !== "]") return null;
+        const path = tomlPath(src.slice(from, k));
+        if (!path) return null;
+        table = path;
+        k += array ? 2 : 1;
+        while (k < n && src[k] !== "\n") {
+          if (src[k] === "#") { while (k < n && src[k] !== "\n") k++; break; }
+          if (!/\s/.test(src[k])) return null;
+          k++;
+        }
+        i = k;
+        continue;
+      }
+      const eq = tomlEquals(src.slice(i));
+      if (eq < 0) return null;
+      const key = tomlPath(src.slice(i, i + eq));
+      if (!key) return null;
+      const value = tomlValue(src, i + eq + 1);
+      i = value.end;
+      const p = [...table, ...key];
+      const text = value.text;
+      if (is(p, "name")) name = text.match(/^"((?:[^"\\]|\\.)*)"$/)?.[1] ?? text.match(/^'([^']*)'$/)?.[1] ?? name;
+      if ((is(p, "observability", "enabled") || is(p, "observability", "logs", "enabled")) && text === "true") logsOn = true;
+      if (is(p, "observability") && tomlInlineEnabled(text, true)) logsOn = true;
+      if (is(p, "observability", "logs") && tomlInlineEnabled(text, false)) logsOn = true;
+    }
+    return { name, logsOn };
+  } catch { return null; }
+}
+
+/**
+ * A wrangler config's worker name and whether Workers Logs are on (`observability.enabled` or
+ * `observability.logs.enabled`, top level only: `env.*` overrides are not read). A leading BOM is ignored.
+ * null = could not parse.
+ */
+export function wranglerObservability(src: string, toml: boolean): { name: string | null; logsOn: boolean } | null {
+  const text = src.replace(/^﻿/, "");
+  if (toml) return tomlObservability(text);
+  try {
+    const cfg = JSON.parse(stripJsonc(text)) as { name?: unknown; observability?: { enabled?: unknown; logs?: { enabled?: unknown } } };
+    const o = cfg?.observability;
+    return { name: typeof cfg?.name === "string" ? cfg.name : null, logsOn: o?.enabled === true || o?.logs?.enabled === true };
   } catch { return null; }
 }
 
@@ -374,29 +583,40 @@ export function parseAnalyticsChecks(source: string | null): { checks: Check[]; 
   return out;
 }
 
+/** `~`, `~/x`, `$HOME`, `$HOME/x` and `${HOME}/x` mean the home directory. */
+export function expandHome(p: string, home = homedir()): string {
+  const m = p.match(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)(.*)$/);
+  return m ? join(home, m[1]) : p;
+}
+
 /**
  * Directories to look in for the deploy's wrangler config, in order: `cd` targets in the command, the parent of
  * `--config`/`-c`, the tool cwd, then `<root>/<worker>` for each configured root (only when the worker name is known).
+ * `~` and `$HOME` expand in cd targets and roots; a relative root is taken from the home directory, a relative cd
+ * target from the call's cwd.
  */
 export function configSearchDirs(o: DeployOrigin, configRoots: string[] = [], home = homedir()): string[] {
   const dirs: string[] = [];
-  const expand = (p: string) => (p.startsWith("~/") ? join(home, p.slice(2)) : p);
+  const fromCwd = (p: string) => (isAbsolute(p) ? p : join(o.cwd ?? home, p));
   for (const m of o.command.matchAll(/(?:^|[;&|]\s*)cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)) {
-    const p = expand(m[1].replace(/^["']|["']$/g, ""));
-    dirs.push(p.startsWith("/") ? p : join(o.cwd ?? home, p));
+    dirs.push(fromCwd(expandHome(m[1].replace(/^["']|["']$/g, ""), home)));
   }
   for (const m of o.command.matchAll(/(?<![\w-])(?:--config|-c)[ =]("[^"]+"|'[^']+'|\S+)/g)) {
-    const p = expand(m[1].replace(/^["']|["']$/g, ""));
-    dirs.push(join(p.startsWith("/") ? p : join(o.cwd ?? home, p), ".."));
+    dirs.push(join(fromCwd(expandHome(m[1].replace(/^["']|["']$/g, ""), home)), ".."));
   }
   if (o.cwd) dirs.push(o.cwd);
-  if (o.worker) for (const root of configRoots) dirs.push(join(expand(root), o.worker));
+  if (o.worker) for (const root of configRoots) {
+    const r = expandHome(root, home);
+    dirs.push(join(isAbsolute(r) ? r : join(home, r), o.worker));
+  }
   return dirs;
 }
 
 /**
  * The observability gap for one Workers deploy, or null when Workers Logs are on. No wrangler config found (or a
- * deploy that cannot be traced) means this is not a Workers deploy as far as the gate can tell: null, no gap.
+ * deploy that cannot be traced) means this is not a Workers deploy as far as the gate can tell: null, no gap. A config
+ * that is found but cannot be read or parsed is a distinct gap, never a silent skip. Only the top-level
+ * `observability` is read; `env.*` overrides are ignored.
  */
 export function observabilityGap(
   o: DeployOrigin | undefined,
@@ -407,18 +627,30 @@ export function observabilityGap(
 ): string | null {
   const fix = `set "observability": { "enabled": true } in the wrangler config and redeploy`;
   if (!o) return null;
+  let unreadable: string | null = null;
   for (const dir of configSearchDirs(o, configRoots, home)) {
     for (const f of WRANGLER_FILES) {
       const p = join(dir, f);
       if (!exists(p)) continue;
-      let parsed: ReturnType<typeof wranglerObservability>;
-      try { parsed = wranglerObservability(String(read(p, "utf-8")), f.endsWith(".toml")); } catch { continue; }
-      if (!parsed) continue;
+      let parsed: ReturnType<typeof wranglerObservability> = null;
+      try { parsed = wranglerObservability(String(read(p, "utf-8")), f.endsWith(".toml")); } catch { /* counted below */ }
+      if (!parsed) { unreadable ??= p; continue; }
       if (o.worker && parsed.name !== null && parsed.name !== o.worker) continue;
       return parsed.logsOn ? null : `Workers observability — worker "${o.worker ?? "unknown"}": ${p} has Workers Logs off; ${fix}`;
     }
   }
-  return null;
+  return unreadable ? `Workers observability — worker "${o.worker ?? "unknown"}": could not parse ${unreadable}, so Workers Logs could not be checked; fix the file and redeploy` : null;
+}
+
+/** The workers-logs checks among the declared ones, for a deploy of either kind of host. */
+export function workersLogsGaps(origin: DeployOrigin | undefined, declared: { checks: Check[] }, home = homedir()): string[] {
+  const gaps = new Set<string>();
+  for (const check of declared.checks) {
+    if (check.kind !== "wrangler-logs") continue;
+    const gap = observabilityGap(origin, check.configRoots, readFileSync, existsSync, home);
+    if (gap) gaps.add(gap);
+  }
+  return [...gaps];
 }
 
 /** The script `src` values of the live page at `https://<domain>/`, or null when the page could not be read. */
@@ -448,25 +680,19 @@ export async function analyticsChecksGaps(
   const missing: string[] = [];
   if (declared.unknown.length)
     missing.push(`analytics — deploy-registration-gate.json analyticsChecks names an unknown check: ${declared.unknown.join(", ")} (known: ${Object.keys(CHECK_PRESETS).join(", ")}, or { name, page })`);
-  const pageChecks: Extract<Check, { kind: "page" }>[] = [];
-  for (const check of declared.checks) {
-    if (check.kind === "page") pageChecks.push(check);
-    else if (check.kind === "wrangler-logs") {
-      const gap = observabilityGap(origin, check.configRoots, readFileSync, existsSync, home);
-      if (gap) missing.push(gap);
-    }
-  }
+  missing.push(...workersLogsGaps(origin, declared, home));
+  const pageChecks = declared.checks.filter((c): c is Extract<Check, { kind: "page" }> => c.kind === "page");
   // Page entries are any-of: sites may use different trackers, so one passing entry satisfies the page.
   if (pageChecks.length && !analyticsOptedOut(projects, host.replace(/^www\./, ""))) {
     const scripts: PageScriptCache = new Map();
     const results = await Promise.all(pageChecks.map(async (c) => ({ c, why: await c.run(host, fetcher, scripts) })));
     if (!results.some((r) => r.why !== null && r.why.length === 0)) {
-      const failed = results.filter((r) => r.why !== null);
-      if (failed.length === 0) {
+      const unread = `probe could not read https://${host}/ (unreachable, non-2xx, or redirected off-host)`;
+      if (results.every((r) => r.why === null)) {
         // A probe that could not read the page proves nothing, so it is a gap, not a pass.
-        missing.push(`analytics — probe could not read https://${host}/ (unreachable, non-2xx, or redirected off-host); fix the page, or mark the PROJECTS.md domain cell no-analytics if this host serves no pages`);
+        missing.push(`analytics — ${unread}; fix the page, or mark the PROJECTS.md domain cell no-analytics if this host serves no pages`);
       } else {
-        missing.push(`analytics — https://${host}/ passes none of the declared page checks (${failed.map((r) => `${r.c.name}: ${r.why!.join("; ")}`).join(" | ")})`);
+        missing.push(`analytics — https://${host}/ passes none of the declared page checks (${results.map((r) => `${r.c.name}: ${r.why === null ? unread : r.why.join("; ")}`).join(" | ")})`);
       }
     }
   }
@@ -716,7 +942,7 @@ export function registrationGaps(host: string, projects: string, inventory: stri
   return missing;
 }
 
-/** True when any PROJECTS.md line names this apex as a whole host token and opts out of both analytics legs. */
+/** True when any PROJECTS.md line names this apex as a whole host token and opts out of the analytics registry check and the page entries of analyticsChecks (not workers-logs). */
 export function analyticsOptedOut(projects: string, apex: string): boolean {
   const escapedApex = apex.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const hostToken = new RegExp(`(^|[^a-z0-9.-])${escapedApex}(?![a-z0-9.-])`, "i");
@@ -1094,6 +1320,37 @@ export function analyticsRegistryLegGaps(host: string, projects: string, leg: An
 }
 
 /**
+ * The block text for a custom-domain deploy. Registration or hardening gaps keep the original wording; when the only
+ * gaps are from the declared analytics and logs checks the text names those instead of a missing registration.
+ */
+export function customDomainReason(host: string, registrationAndHardening: string[], checks: string[]): string {
+  const again = `Fires once per turn, and again at the end of every later turn until the check comes back clean.`;
+  if (registrationAndHardening.length === 0) {
+    return `DEPLOY CHECK FAILED. This session deployed a worker with the custom domain "${host}", and a check declared in ` +
+      `analyticsChecks (or the analytics registry config) in USER/CONFIG/deploy-registration-gate.json found: ${checks.join(" AND ")}. ` +
+      `Fix each one, or remove the entry from the config if it does not apply to this host, then restate. ${again}`;
+  }
+  return `UNREGISTERED PUBLIC DEPLOY. This session deployed a worker with the custom domain ` +
+    `"${host}", but it is not fully registered/hardened: ${[...registrationAndHardening, ...checks].join(" AND ")}. Every public site is registered in the same ` +
+    `motion as its deploy: add the missing registration(s), run ` +
+    `\`bunker adopt\` + \`bunker sync-cloud --deploy\` if not yet adopted (where Bunker is installed; it is not in the public release payload), then restate. ${again}`;
+}
+
+/** The block text for workers.dev workers: original wording when any registration gap exists, a logs-specific one when only checks failed. */
+export function workersDevReason(gaps: { h: string; missing: string[]; checks: string[] }[]): string {
+  if (gaps.every((g) => g.missing.length === 0)) {
+    return `WORKERS CHECK FAILED. This session deployed workers.dev worker(s) and a check declared in analyticsChecks in ` +
+      `USER/CONFIG/deploy-registration-gate.json found: ${gaps.map((g) => `"${g.h}" ${g.checks.join(" AND ")}`).join("; ")}. ` +
+      `Fix each one, or remove the entry from the config if it does not apply, then restate. ` +
+      `Fires once per turn, and again at the end of every later turn until every host is clean.`;
+  }
+  return `UNCLASSIFIED PUBLIC WORKER. This session deployed workers.dev worker(s) that answer on the public internet but are not ` +
+    `enrolled. Fix it in this turn by enrolling or exempting each one: ${gaps.map((g) => `"${g.h}" missing ${[...g.missing, ...g.checks].join(" AND ")}`).join("; ")}. A public endpoint gets every missing registration; a worker that needs none (bearer-gated fleet, internal-only) gets a ` +
+    `\`workersDevExempt\` entry {prefix, reason} in USER/CONFIG/deploy-registration-gate.json. Atlas picks it up on its own. ` +
+    `Fires once per turn, and again at the end of every later turn until every host is enrolled or exempt.`;
+}
+
+/**
  * TranscriptParser answers a read error with an empty transcript, so empty text is evidence only
  * when the file really is an empty file; anything else (missing, not a file, unreadable bytes) throws.
  */
@@ -1166,9 +1423,9 @@ export async function run(
       if (seen.has(cleanKey)) continue;
       const fp = `${sid}:${turn}:${d}`;
       if (seen.has(fp)) continue;
+      // Registration and hardening gaps keep their own wording; the declared analytics and logs checks are reported apart.
       const missing: string[] = registrationGaps(d, projects, inventory, bunkerConfigsOnce());
-      missing.push(...analyticsRegistryLegGaps(d, projects, analyticsLeg));
-      missing.push(...await analyticsChecksGaps(d, deployOf[d], projects, analyticsChecks));
+      const checkGaps = [...analyticsRegistryLegGaps(d, projects, analyticsLeg), ...await analyticsChecksGaps(d, deployOf[d], projects, analyticsChecks)];
 
       if (existsSync(SWEEP_TOOL)) {
         const gaps = await hardeningGapsWithRetry(d);
@@ -1177,19 +1434,11 @@ export async function run(
         else if (gaps.length)
           missing.push(`edge hardening — live probe missing ${gaps.join("+")}; run \`${SWEEP_CMD}\` (idempotent, account-wide)`);
       }
-      if (missing.length) {
+      if (missing.length || checkGaps.length) {
         // A failed state write never cancels a block already decided; it only means the
         // next turn probes again (2026-10-13 audit, finding 19).
         recordBlocked(fp);
-        return {
-          decision: "block",
-          reason:
-            `UNREGISTERED PUBLIC DEPLOY. This session deployed a worker with the custom domain ` +
-            `"${d}", but it is not fully registered/hardened: ${missing.join(" AND ")}. Every public site is registered in the same ` +
-            `motion as its deploy: add the missing registration(s), run ` +
-            `\`bunker adopt\` + \`bunker sync-cloud --deploy\` if not yet adopted (where Bunker is installed; it is not in the public release payload), then restate. ` +
-            `Fires once per turn, and again at the end of every later turn until the check comes back clean.`,
-        };
+        return { decision: "block", reason: customDomainReason(d, missing, checkGaps) };
       }
       recordBlocked(cleanKey); // best effort: a failed write only means one more probe next turn
     }
@@ -1201,19 +1450,13 @@ export async function run(
     if (fresh.length) {
       const bunkerConfigs = bunkerConfigsOnce();
       const exemptions = parseWorkersDevExemptions(existsSync(REGISTRY_CONFIG) ? readFileSync(REGISTRY_CONFIG, "utf-8") : null);
+      // workers-logs applies to workers.dev deploys too; page entries are for custom domains only.
       const gaps = fresh
-        .map((h) => ({ h, missing: workersDevGaps(h, projects, inventory, bunkerConfigs, exemptions) }))
-        .filter((g) => g.missing.length);
+        .map((h) => ({ h, missing: workersDevGaps(h, projects, inventory, bunkerConfigs, exemptions), checks: workersLogsGaps(deployOf[h], analyticsChecks) }))
+        .filter((g) => g.missing.length || g.checks.length);
       if (gaps.length) {
         for (const g of gaps) recordBlocked(`${sid}:${turn}:${g.h}`); // best effort: the block stands either way (finding 19)
-        return {
-          decision: "block",
-          reason:
-            `UNCLASSIFIED PUBLIC WORKER. This session deployed workers.dev worker(s) that answer on the public internet but are not ` +
-            `enrolled. Fix it in this turn by enrolling or exempting each one: ${gaps.map((g) => `"${g.h}" missing ${g.missing.join(" AND ")}`).join("; ")}. A public endpoint gets every missing registration; a worker that needs none (bearer-gated fleet, internal-only) gets a ` +
-            `\`workersDevExempt\` entry {prefix, reason} in USER/CONFIG/deploy-registration-gate.json. Atlas picks it up on its own. ` +
-            `Fires once per turn, and again at the end of every later turn until every host is enrolled or exempt.`,
-        };
+        return { decision: "block", reason: workersDevReason(gaps) };
       }
     }
     return hold();

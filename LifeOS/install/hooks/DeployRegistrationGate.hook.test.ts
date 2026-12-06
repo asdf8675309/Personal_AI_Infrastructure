@@ -7,15 +7,23 @@ import {
   analyticsRegistryConfigured,
   analyticsRegistryLegGaps,
   configSearchDirs,
+  customDomainReason,
+  deployOrigins,
+  expandHome,
   loadAnalyticsLeg,
+  observabilityGap,
   parseAnalyticsChecks,
   readInventory,
   registrationGaps,
   scanDeploys,
   stripJsonc,
+  substringPageCheck,
   workersDevGaps,
+  workersDevReason,
+  workersLogsGaps,
   wranglerObservability,
   type AnalyticsLeg,
+  type Check,
   type DeployOrigin,
 } from "./DeployRegistrationGate.hook";
 
@@ -500,5 +508,278 @@ describe("inventory leg", () => {
     const projects = `- ${host}\n`;
     expect(workersDevGaps(host, projects, null, null, [])).toEqual([]);
     expect(workersDevGaps(host, projects, "", null, []).join(" ")).toContain("infra-inventory.ts");
+  });
+});
+
+/** A transcript with one Bash deploy call and its output. */
+function transcript(command: string, output: string, cwd = "/work"): string {
+  return [
+    { sessionId: "s1", type: "assistant", cwd, message: { content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command } }] } },
+    { sessionId: "s1", type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: output }] } },
+  ].map((l) => JSON.stringify(l)).join("\n");
+}
+const deployBlock = (worker: string, host: string, kind: "custom" | "dev") =>
+  `Uploaded ${worker} (1.2 sec)\nDeployed ${worker} triggers (0.5 sec)\n  ${kind === "custom" ? `${host} (custom domain)` : `https://${host}`}\n`;
+
+describe("workers.dev deploys", () => {
+  test("scanDeploys records the origin of a workers.dev-only deploy, keyed by host", () => {
+    const scan = scanDeploys(transcript("bunx wrangler deploy", deployBlock("demo-worker", "demo-worker.acct.workers.dev", "dev")), "s1");
+    expect(scan.workersDev).toEqual(["demo-worker.acct.workers.dev"]);
+    expect(scan.custom).toEqual([]);
+    expect(scan.deployOf["demo-worker.acct.workers.dev"]).toEqual({ command: "bunx wrangler deploy", cwd: "/work", worker: "demo-worker" });
+  });
+
+  test("workers-logs judges a workers.dev deploy; page entries do not apply to it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "drg-dev-"));
+    try {
+      writeFileSync(join(dir, "wrangler.jsonc"), `{ "name": "demo-worker", "observability": { "enabled": false } }`);
+      const scan = scanDeploys(transcript("bunx wrangler deploy", deployBlock("demo-worker", "demo-worker.acct.workers.dev", "dev"), dir), "s1");
+      const origin = scan.deployOf["demo-worker.acct.workers.dev"];
+      expect(workersLogsGaps(origin, declare("workers-logs"))[0]).toContain("Workers Logs off");
+      expect(workersLogsGaps(origin, declare("plausible"))).toEqual([]);
+      expect(workersLogsGaps(origin, parseAnalyticsChecks(null))).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a custom domain keeps the deploy off the workers.dev list", () => {
+    const scan = scanDeploys(transcript("bunx wrangler deploy", `Uploaded demo-worker (1 sec)\nDeployed demo-worker triggers (1 sec)\n  shop.google.com (custom domain)\n  https://demo-worker.acct.workers.dev\n`), "s1");
+    expect(scan.custom).toEqual(["shop.google.com"]);
+    expect(scan.workersDev).toEqual([]);
+  });
+});
+
+describe("two deploys in one command", () => {
+  const two = deployBlock("alpha", "a.google.com", "custom") + deployBlock("beta", "b.google.com", "custom");
+
+  test("each host gets its own worker name and its own cd target", () => {
+    const scan = scanDeploys(transcript("cd a && wrangler deploy; cd b && wrangler deploy", two), "s1");
+    expect(scan.deployOf["a.google.com"]).toEqual({ command: "cd a && wrangler deploy", cwd: "/work", worker: "alpha" });
+    expect(scan.deployOf["b.google.com"]).toEqual({ command: "cd b && wrangler deploy", cwd: "/work", worker: "beta" });
+  });
+
+  test("a custom domain and a workers.dev host from different deploys stay separate", () => {
+    const scan = scanDeploys(transcript("cd a && wrangler deploy; cd b && wrangler deploy", deployBlock("alpha", "a.google.com", "custom") + deployBlock("beta", "beta.acct.workers.dev", "dev")), "s1");
+    expect(scan.custom).toEqual(["a.google.com"]);
+    expect(scan.workersDev).toEqual(["beta.acct.workers.dev"]);
+    expect(scan.deployOf["beta.acct.workers.dev"]?.worker).toBe("beta");
+  });
+
+  test("deploy statements without their own cd after a separate cd keep only the worker name", () => {
+    expect(deployOrigins({ command: "cd a; wrangler deploy; wrangler deploy", cwd: "/work" }, ["alpha", "beta"]))
+      .toEqual([{ command: "", worker: "alpha" }, { command: "", worker: "beta" }]);
+  });
+
+  test("deploy statements with no cd anywhere keep the call's cwd", () => {
+    expect(deployOrigins({ command: "wrangler deploy; wrangler deploy --env x", cwd: "/work" }, ["alpha", "beta"]))
+      .toEqual([{ command: "wrangler deploy", cwd: "/work", worker: "alpha" }, { command: "wrangler deploy --env x", cwd: "/work", worker: "beta" }]);
+  });
+
+  test("a count mismatch keeps only the worker names, never a guessed directory", () => {
+    const origins = deployOrigins({ command: "cd a && wrangler deploy && cd b && wrangler deploy", cwd: "/work" }, ["alpha", "beta"]);
+    expect(origins).toEqual([{ command: "", worker: "alpha" }, { command: "", worker: "beta" }]);
+  });
+
+  test("the second host does not inherit the first host's config", () => {
+    const root = mkdtempSync(join(tmpdir(), "drg-two-"));
+    try {
+      mkdirSync(join(root, "a"));
+      mkdirSync(join(root, "b"));
+      writeFileSync(join(root, "a", "wrangler.jsonc"), `{ "name": "alpha", "observability": { "enabled": false } }`);
+      writeFileSync(join(root, "b", "wrangler.jsonc"), `{ "name": "beta", "observability": { "enabled": true } }`);
+      const scan = scanDeploys(transcript("cd a && wrangler deploy; cd b && wrangler deploy", two, root), "s1");
+      expect(workersLogsGaps(scan.deployOf["a.google.com"], declare("workers-logs"))[0]).toContain(join(root, "a", "wrangler.jsonc"));
+      expect(workersLogsGaps(scan.deployOf["b.google.com"], declare("workers-logs"))).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("TOML reader", () => {
+  const read = (toml: string) => wranglerObservability(toml, true);
+
+  test("root dotted keys count", () => {
+    expect(read(`name = "w"\nobservability.enabled = true\n`)?.logsOn).toBe(true);
+    expect(read(`name = "w"\nobservability.logs.enabled = true\n`)?.logsOn).toBe(true);
+    expect(read(`name = "w"\nobservability.enabled = false\n`)?.logsOn).toBe(false);
+  });
+
+  test("[observability] and [observability.logs] tables count, and a later table does not leak in", () => {
+    expect(read(`name = "w"\n[observability]\nenabled = true\n`)?.logsOn).toBe(true);
+    expect(read(`name = "w"\n[observability.logs]\nenabled = true\n`)?.logsOn).toBe(true);
+    expect(read(`name = "w"\n[observability]\nhead_sampling_rate = 1\n[vars]\nenabled = true\n`)?.logsOn).toBe(false);
+  });
+
+  test("inline tables count, including nested braces", () => {
+    expect(read(`name = "w"\nobservability = { enabled = true }\n`)?.logsOn).toBe(true);
+    expect(read(`name = "w"\nobservability = { logs = { invocation_logs = true }, enabled = true }\n`)?.logsOn).toBe(true);
+    expect(read(`name = "w"\nobservability = { logs = { enabled = true } }\n`)?.logsOn).toBe(true);
+    expect(read(`name = "w"\nobservability.logs = { enabled = true }\n`)?.logsOn).toBe(true);
+    expect(read(`name = "w"\nobservability = { logs = { invocation_logs = true } }\n`)?.logsOn).toBe(false);
+  });
+
+  test("keys under [env.*], [[services]] and other tables never count as top level", () => {
+    expect(read(`name = "w"\n[env.staging.observability]\nenabled = true\n`)?.logsOn).toBe(false);
+    expect(read(`name = "w"\n[env.staging]\nobservability = { enabled = true }\n`)?.logsOn).toBe(false);
+    expect(read(`name = "w"\n[[services]]\nbinding = "X"\nenabled = true\n`)?.logsOn).toBe(false);
+    expect(read(`name = "w"\n[[workflows]]\nname = "flow"\nobservability.enabled = true\n`)?.logsOn).toBe(false);
+  });
+
+  test("name comes only from the root table", () => {
+    expect(read(`[[services]]\nname = "svc"\n[env.staging]\nname = "w-staging"\n`)?.name).toBeNull();
+    expect(read(`[[services]]\nname = "svc"\n`)?.name).toBeNull();
+    expect(read(`name = "w"\n[[services]]\nname = "svc"\n`)?.name).toBe("w");
+    expect(read(`# top\nname = "w" # trailing\n`)?.name).toBe("w");
+  });
+
+  test("single- and double-quoted strings and keys", () => {
+    expect(read(`name = 'w'\n`)?.name).toBe("w");
+    expect(read(`"name" = "w"\n"observability"."enabled" = true\n`)).toEqual({ name: "w", logsOn: true });
+    expect(read(`name = "w"\n['observability']\n'enabled' = true\n`)?.logsOn).toBe(true);
+    expect(read(`name = "has # and [observability] inside"\n`)?.logsOn).toBe(false);
+  });
+
+  test("multi-line arrays and strings do not confuse the table tracking", () => {
+    const toml = `name = "w"\ncompatibility_flags = [\n  "a",\n  "b"\n]\nnote = """\n[observability]\nenabled = true\n"""\n[observability]\nenabled = true\n`;
+    expect(read(toml)).toEqual({ name: "w", logsOn: true });
+    expect(read(`name = "w"\nnote = """\n[observability]\nenabled = true\n"""\n`)?.logsOn).toBe(false);
+  });
+
+  test("a table header named only in a comment does not switch tables", () => {
+    expect(read(`name = "w"\n# [observability]\nenabled = true\n`)?.logsOn).toBe(false);
+  });
+
+  test("malformed TOML is unparseable", () => {
+    expect(read(`name = "w\n`)).toBeNull();
+    expect(read(`not a key\n`)).toBeNull();
+    expect(read(`name = "w"\nlist = [1, 2\n`)).toBeNull();
+  });
+});
+
+describe("unparseable and BOM configs", () => {
+  const origin = (dir: string): DeployOrigin => ({ command: "wrangler deploy", cwd: dir, worker: "demo-worker" });
+  function inProject<T>(file: string, content: string | null, fn: (dir: string) => T): T {
+    const dir = mkdtempSync(join(tmpdir(), "drg-parse-"));
+    try {
+      if (content !== null) writeFileSync(join(dir, file), content);
+      return fn(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("a leading BOM is ignored in JSON, JSONC and TOML", () => {
+    expect(wranglerObservability(`﻿{ "name": "w", "observability": { "enabled": true } }`, false)).toEqual({ name: "w", logsOn: true });
+    expect(wranglerObservability(`﻿// c\n{ "name": "w", "observability": { "enabled": true }, }`, false)?.logsOn).toBe(true);
+    expect(wranglerObservability(`﻿name = "w"\n[observability]\nenabled = true\n`, true)).toEqual({ name: "w", logsOn: true });
+    inProject("wrangler.json", `﻿{ "name": "demo-worker", "observability": { "enabled": true } }`, (dir) => {
+      expect(observabilityGap(origin(dir))).toBeNull();
+    });
+  });
+
+  test("a config that is found but cannot be parsed is a distinct gap", () => {
+    inProject("wrangler.jsonc", `{ "name": "demo-worker", `, (dir) => {
+      const gap = observabilityGap(origin(dir));
+      expect(gap).toContain("could not parse");
+      expect(gap).toContain(join(dir, "wrangler.jsonc"));
+    });
+    inProject("wrangler.toml", `name = "demo-worker\n`, (dir) => {
+      expect(observabilityGap(origin(dir))).toContain("could not parse");
+    });
+  });
+
+  test.skipIf(!CAN_CHMOD)("a config that is found but cannot be read (mode 000) is the same gap", () => {
+    inProject("wrangler.jsonc", `{ "name": "demo-worker" }`, (dir) => {
+      chmodSync(join(dir, "wrangler.jsonc"), 0o000);
+      try {
+        expect(observabilityGap(origin(dir))).toContain("could not parse");
+      } finally {
+        chmodSync(join(dir, "wrangler.jsonc"), 0o600);
+      }
+    });
+  });
+
+  test("an unparseable config does not hide a valid one found later", () => {
+    inProject("wrangler.jsonc", `{ "name": `, (dir) => {
+      writeFileSync(join(dir, "wrangler.toml"), `name = "demo-worker"\nobservability.enabled = true\n`);
+      expect(observabilityGap(origin(dir))).toBeNull();
+    });
+  });
+
+  test("not found and an untraceable deploy stay silent", () => {
+    inProject("wrangler.jsonc", null, (dir) => {
+      expect(observabilityGap(origin(dir))).toBeNull();
+    });
+    expect(observabilityGap(undefined)).toBeNull();
+  });
+
+  test("only the top-level observability is read: an env override is ignored", () => {
+    inProject("wrangler.jsonc", `{ "name": "demo-worker", "observability": { "enabled": false }, "env": { "prod": { "observability": { "enabled": true } } } }`, (dir) => {
+      expect(observabilityGap(origin(dir))).toContain("Workers Logs off");
+    });
+  });
+});
+
+describe("home expansion", () => {
+  test("expandHome handles ~, ~/x, $HOME, $HOME/x and ${HOME}/x, and leaves lookalikes alone", () => {
+    expect(expandHome("~", "/fake-root")).toBe("/fake-root");
+    expect(expandHome("~/x", "/fake-root")).toBe("/fake-root/x");
+    expect(expandHome("$HOME", "/fake-root")).toBe("/fake-root");
+    expect(expandHome("$HOME/x", "/fake-root")).toBe("/fake-root/x");
+    expect(expandHome("${HOME}/x", "/fake-root")).toBe("/fake-root/x");
+    expect(expandHome("~user/x", "/fake-root")).toBe("~user/x");
+    expect(expandHome("$HOMEDIR/x", "/fake-root")).toBe("$HOMEDIR/x");
+  });
+
+  test("cd targets and roots expand; a relative root is taken from home, a relative cd from cwd", () => {
+    const o: DeployOrigin = { command: "cd ~/app && wrangler deploy; cd $HOME/other; cd rel", cwd: "/work", worker: "w" };
+    expect(configSearchDirs(o, ["~/r1", "$HOME/r2", "r3", "~"], "/fake-root")).toEqual([
+      "/fake-root/app", "/fake-root/other", "/work/rel", "/work",
+      "/fake-root/r1/w", "/fake-root/r2/w", "/fake-root/r3/w", "/fake-root/w",
+    ]);
+  });
+});
+
+describe("block wording and page report", () => {
+  test("only analytics or logs gaps: a check-specific heading, no registration or bunker text", () => {
+    const text = customDomainReason("shop.google.com", [], ["Workers observability — worker \"w\": x has Workers Logs off"]);
+    expect(text).toContain("DEPLOY CHECK FAILED");
+    expect(text).not.toContain("UNREGISTERED");
+    expect(text).not.toContain("bunker adopt");
+    expect(text).toContain("Workers Logs off");
+  });
+
+  test("any registration or hardening gap keeps the original wording and appends the check gaps", () => {
+    const text = customDomainReason("shop.google.com", ["PROJECTS.md row (+ routing alias)"], ["analytics — x"]);
+    expect(text).toContain("UNREGISTERED PUBLIC DEPLOY");
+    expect(text).toContain("bunker adopt");
+    expect(text).toContain("PROJECTS.md row (+ routing alias) AND analytics — x");
+  });
+
+  test("workers.dev: logs-only gaps get their own heading, registration gaps keep the original", () => {
+    expect(workersDevReason([{ h: "w.acct.workers.dev", missing: [], checks: ["logs off"] }])).toContain("WORKERS CHECK FAILED");
+    expect(workersDevReason([{ h: "w.acct.workers.dev", missing: [], checks: ["logs off"] }])).not.toContain("UNCLASSIFIED");
+    const mixed = workersDevReason([{ h: "w.acct.workers.dev", missing: ["PROJECTS.md row"], checks: ["logs off"] }]);
+    expect(mixed).toContain("UNCLASSIFIED PUBLIC WORKER");
+    expect(mixed).toContain("PROJECTS.md row AND logs off");
+  });
+
+  test("a page entry that could not read the page is named in the gap when others ran", async () => {
+    const unreadable: Check = { kind: "page", name: "custom-probe", expects: "x", run: async () => null };
+    const { fetcher } = siteFetcher({ "/": page("/app.js") });
+    const gaps = await analyticsChecksGaps("shop.google.com", NO_ORIGIN, PROJECTS, { checks: [unreadable, substringPageCheck("plausible", "plausible.io/js/")], unknown: [] }, fetcher);
+    expect(gaps.length).toBe(1);
+    expect(gaps[0]).toContain("custom-probe: probe could not read https://shop.google.com/");
+    expect(gaps[0]).toContain("plausible: no script src contains plausible.io/js/");
+  });
+
+  test("every page entry unreadable keeps the single could-not-read line", async () => {
+    const unreadable: Check = { kind: "page", name: "custom-probe", expects: "x", run: async () => null };
+    const gaps = await analyticsChecksGaps("shop.google.com", NO_ORIGIN, PROJECTS, { checks: [unreadable], unknown: [] }, NO_FETCH);
+    expect(gaps.length).toBe(1);
+    expect(gaps[0]).toContain("probe could not read https://shop.google.com/");
+    expect(gaps[0]).not.toContain("passes none");
   });
 });
