@@ -126,10 +126,14 @@ install can feed its own scanner's results instead, through a local ledger:
 
 - **Path:** `LIFEOS/USER/SECURITY/ACHILLES/scanner-findings.jsonl` (private USER
   tree). `ACHILLES_SCANNER_LEDGER_PATH` overrides it.
-- **Precedence:** a Worker configured in `~/.config/workflows/config.yaml` always
-  wins and the file is not read. With no Worker, the file is read when it exists.
-  With neither, nothing changes: `sync-scanner` says "no scanner configured" and
-  SOC-0001 and SOC-0002 stay `unknown`.
+- **Precedence:** a Worker configured in `~/.config/workflows/config.yaml` wins
+  and the file is not read. With no Worker, the file is read when it exists.
+  With neither, `sync-scanner` says "no scanner configured" and SOC-0001 and
+  SOC-0002 stay `unknown`. Each reader decides "configured" with its own existing
+  check: `AchillesSync.ts` (`scannerConfig()`) also validates the hostname labels
+  and origin, while the Socrates adapter (`fleetConfig()`) needs only `subdomain`
+  and `auth_token`. A config that has both keys but fails that validation sends
+  `sync-scanner` to the ledger while Socrates still calls the Worker.
 - **Readers:** `AchillesSync.ts` (`bun LIFEOS/TOOLS/Achilles.ts sync-scanner`) and
   the Socrates `workflows-scanner` adapter. Both apply the rules they apply to
   Worker findings: registration after `seen_count` reaches 3, no `availability`
@@ -138,7 +142,9 @@ install can feed its own scanner's results instead, through a local ledger:
 - **Format:** JSON Lines, one finding per line, the `ScannerFinding` interface in
   `LIFEOS/TOOLS/AchillesSync.ts`. Blank lines are ignored. Your scanner rewrites
   the whole file each run with every finding it tracks, resolved ones included.
-  Each `key` + `first_seen` pair appears once.
+  Each `key` + `first_seen` pair appears once. Write it atomically: write a temp
+  file in the same directory, then rename it over `scanner-findings.jsonl`, so a
+  reader never sees a torn last line.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -148,9 +154,9 @@ install can feed its own scanner's results instead, through a local ledger:
 | `check` | string | the check name |
 | `severity` | string | `critical`, `high`, `medium` or `low`; any other value is skipped and reported |
 | `evidence` | string | what the probe saw |
-| `first_seen`, `last_seen` | ISO date | first and latest failing run |
+| `first_seen`, `last_seen` | ISO 8601 date-time with a zone | first and latest failing run, such as `2026-12-01T00:00:00Z` |
 | `seen_count` | integer | consecutive failing runs |
-| `resolved_at` | ISO date or `null` | when it stopped failing; `null` while open (required) |
+| `resolved_at` | ISO 8601 date-time with a zone, or `null` | when it stopped failing; `null` while open (required) |
 | `resolved_reason` | optional | `pass`, `tombstoned`, `not-applicable` or `retired`; absent means `pass` |
 | `resolved_note` | optional string | carried into the entry when `tombstoned` |
 
@@ -162,7 +168,8 @@ A malformed ledger is an error, never skipped: `sync-scanner` exits 1 and the
 Socrates answer is `unknown`, both naming the file and line. To count the scanner
 in the security audit's coverage, set the `workflows-scanner` finder in
 `USER/SECURITY/AUDIT/finders.json` to `"mode": "run"` with
-`"run": ["bun", "LIFEOS/TOOLS/Achilles.ts", "sync-scanner"]`. The `achilles-sync`
+`"run": ["bun", "LIFEOS/TOOLS/Achilles.ts", "sync-scanner"]`. With neither a Worker
+nor a ledger, that finder exits 0 with "nothing to sync" and still counts as ran. The `achilles-sync`
 and `security-audit` workflow definitions are maintainer-side: on a public
 install, schedule `sync-scanner` and `bun LIFEOS/TOOLS/SecurityAudit.ts run`
 yourself.
