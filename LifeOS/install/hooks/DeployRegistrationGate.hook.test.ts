@@ -407,8 +407,8 @@ describe("analyticsChecks: workers-logs", () => {
 
   test("search order: cd target, then --config parent, then cwd, then roots; ~/ expands", () => {
     const o = { command: "cd ./app && wrangler deploy --config conf/wrangler.toml", cwd: "/work", worker: "demo-worker" };
-    expect(configSearchDirs(o, ["~/roots"], "/home/u")).toEqual(["/work/app", "/work/conf", "/work", "/home/u/roots/demo-worker"]);
-    expect(configSearchDirs({ command: "wrangler deploy -c /abs/dir/wrangler.json", cwd: "/work" }, ["/r"], "/home/u")).toEqual(["/abs/dir", "/work"]);
+    expect(configSearchDirs(o, ["~/roots"], "/fake-root")).toEqual(["/work/app", "/work/conf", "/work", "/fake-root/roots/demo-worker"]);
+    expect(configSearchDirs({ command: "wrangler deploy -c /abs/dir/wrangler.json", cwd: "/work" }, ["/r"], "/fake-root")).toEqual(["/abs/dir", "/work"]);
   });
 
   test("scanDeploys records the worker name, cwd and command of the deploy that printed a domain", () => {
