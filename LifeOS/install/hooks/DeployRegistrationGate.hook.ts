@@ -1,10 +1,12 @@
 #!/usr/bin/env bun
 /**
  * @version 1.11.0
- * 1.11.0 (2026-12-06, absent systems skip on a fresh install): the analytics page probe runs only when the gate
- * config names an analytics registry (the same signal as the registry leg, so the shipped empty config means no
- * analytics gap), and an infra-inventory.ts that names no host (the shipped template) means the inventory leg is
- * not required, the same as an absent file.
+ * 1.11.0 (2026-12-06, analytics page probe and empty-template inventory are skipped until configured): the page
+ * probe runs only when deploy-registration-gate.json names an analytics registry (the same signal as the registry
+ * leg). An install that serves assets/analytics.js but has no registry configured therefore no longer gets the page
+ * probe; to keep it, configure the registry in deploy-registration-gate.json. The inventory leg is not required when
+ * infra-inventory.ts is absent or is still the template with an empty TARGETS array; any other inventory, including
+ * a truncated, empty or dynamically built one, is still checked.
  * 1.10.0 (2026-10-15, security P1 batch 2 S037): discovery runs as an enforce gate through runGate; a
  * transcript that is missing, not a file, or unparseable is unavailable evidence and holds the stop once
  * (the loop-guard re-stop passes), instead of reading as a turn with no deploys. A record the scan cannot read
@@ -336,20 +338,25 @@ export function analyticsRegistryConfigured(source: string | null): boolean {
   }
 }
 
-/** True when the inventory source quotes at least one host name; the shipped template quotes none. */
-export function inventoryNamesHost(inventory: string): boolean {
-  return [...inventoryHosts(inventory)].some((v) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(v));
+/**
+ * True only for the shipped template's state: the one `TARGETS` export is assigned a literal empty array and
+ * nothing else in the code mentions TARGETS (comments removed first), so no push or spread can fill it later.
+ * A truncated, empty or dynamically built inventory is not this.
+ */
+export function inventoryTargetsEmpty(inventory: string): boolean {
+  const code = stripComments(inventory);
+  return /\bexport\s+const\s+TARGETS\b[^=;]*=\s*\[\s*\]\s*(?:;|$)/m.test(code) && (code.match(/\bTARGETS\b/g) ?? []).length === 1;
 }
 
 /**
  * The inventory text; "" (every inventory leg a gap) when it exists but cannot be read; null (leg not required)
- * when the file is absent or names no host, which is the shipped template's state.
+ * when the file is absent or is still the template with an empty TARGETS.
  */
 export function readInventory(path: string): string | null {
   if (!existsSync(path)) return null;
   try {
     const text = readFileSync(path, "utf-8");
-    return inventoryNamesHost(text) ? text : null;
+    return inventoryTargetsEmpty(text) ? null : text;
   } catch { return ""; }
 }
 
@@ -812,6 +819,32 @@ export interface AnalyticsLeg {
   registryUnavailable: string | null;
 }
 
+/**
+ * Reads the gate config into the analytics leg. The page probe rides on the same signal as the registry: no
+ * registry configured means analytics is not set up on this install. Not configured skips the leg; configured but
+ * unusable is a gap (2026-10-13 audit, finding 23). A config that exists but cannot be read cannot say it is
+ * unconfigured, so it counts as configured.
+ */
+export function loadAnalyticsLeg(projects: string, configPath = REGISTRY_CONFIG, home = homedir()): AnalyticsLeg {
+  const leg: AnalyticsLeg = { configured: false, registryFiles: null, registryUnavailable: null };
+  try {
+    const raw = existsSync(configPath) ? readFileSync(configPath, "utf-8") : null;
+    const config = parseAnalyticsRegistryConfig(raw);
+    leg.configured = analyticsRegistryConfigured(raw);
+    if (leg.configured) {
+      if (!config) leg.registryUnavailable = "the analytics registry config in deploy-registration-gate.json is invalid";
+      else {
+        const dir = resolveAnalyticsRegistryDir(projects, config.project, home);
+        leg.registryFiles = readAnalyticsRegistryFiles(dir, config, readFileSync, existsSync);
+        if (leg.registryFiles === null) leg.registryUnavailable = `the ${config.project} registry repo is missing from PROJECTS.md or unreadable`;
+      }
+    }
+  } catch {
+    if (existsSync(configPath)) { leg.configured = true; leg.registryUnavailable = "deploy-registration-gate.json could not be read"; }
+  }
+  return leg;
+}
+
 /** Both analytics checks for one deployed host; empty when the leg is skipped (not configured, or opted out in PROJECTS.md). */
 export async function analyticsLegGaps(
   host: string,
@@ -889,27 +922,7 @@ export async function run(
     const projects = existsSync(PROJECTS_MD) ? readFileSync(PROJECTS_MD, "utf-8") : "";
     // Optional customization: absent file → check not required on this install.
     const inventory = readInventory(INVENTORY_TS);
-    let registryFiles: AnalyticsRegistryFile[] | null = null;
-    // Not configured skips the leg; configured but unusable is a gap (2026-10-13 audit, finding 23).
-    let registryUnavailable: string | null = null;
-    // The analytics page probe rides on the same signal: no registry configured means analytics is not set up here.
-    let analyticsOn = false;
-    try {
-      const raw = existsSync(REGISTRY_CONFIG) ? readFileSync(REGISTRY_CONFIG, "utf-8") : null;
-      const config = parseAnalyticsRegistryConfig(raw);
-      analyticsOn = analyticsRegistryConfigured(raw);
-      if (analyticsOn) {
-        if (!config) registryUnavailable = "the analytics registry config in deploy-registration-gate.json is invalid";
-        else {
-          const dir = resolveAnalyticsRegistryDir(projects, config.project, homedir());
-          registryFiles = readAnalyticsRegistryFiles(dir, config, readFileSync, existsSync);
-          if (registryFiles === null) registryUnavailable = `the ${config.project} registry repo is missing from PROJECTS.md or unreadable`;
-        }
-      }
-    } catch {
-      // A config that exists but cannot be read cannot say it is unconfigured.
-      if (existsSync(REGISTRY_CONFIG)) { analyticsOn = true; registryUnavailable = "deploy-registration-gate.json could not be read"; }
-    }
+    const analyticsLeg = loadAnalyticsLeg(projects);
     const seen = blockedSet();
     const sid = (input as { session_id?: string }).session_id ?? "s";
     // 2026-10-09 (rule-enforcer audit): state is keyed per TURN, not per session. A host with
@@ -927,7 +940,7 @@ export async function run(
       const fp = `${sid}:${turn}:${d}`;
       if (seen.has(fp)) continue;
       const missing: string[] = registrationGaps(d, projects, inventory, bunkerConfigsOnce());
-      missing.push(...await analyticsLegGaps(d, projects, { configured: analyticsOn, registryFiles, registryUnavailable }));
+      missing.push(...await analyticsLegGaps(d, projects, analyticsLeg));
 
       if (existsSync(SWEEP_TOOL)) {
         const gaps = await hardeningGapsWithRetry(d);
