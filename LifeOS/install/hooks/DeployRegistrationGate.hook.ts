@@ -1,6 +1,10 @@
 #!/usr/bin/env bun
 /**
- * @version 1.10.1
+ * @version 1.11.0
+ * 1.11.0 (2026-12-06, absent systems skip on a fresh install): the analytics page probe runs only when the gate
+ * config names an analytics registry (the same signal as the registry leg, so the shipped empty config means no
+ * analytics gap), and an infra-inventory.ts that names no host (the shipped template) means the inventory leg is
+ * not required, the same as an absent file.
  * 1.10.0 (2026-10-15, security P1 batch 2 S037): discovery runs as an enforce gate through runGate; a
  * transcript that is missing, not a file, or unparseable is unavailable evidence and holds the stop once
  * (the loop-guard re-stop passes), instead of reading as a turn with no deploys. A record the scan cannot read
@@ -332,10 +336,21 @@ export function analyticsRegistryConfigured(source: string | null): boolean {
   }
 }
 
-/** The inventory text; "" (every inventory leg a gap) when it exists but cannot be read; null when absent. */
+/** True when the inventory source quotes at least one host name; the shipped template quotes none. */
+export function inventoryNamesHost(inventory: string): boolean {
+  return [...inventoryHosts(inventory)].some((v) => /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(v));
+}
+
+/**
+ * The inventory text; "" (every inventory leg a gap) when it exists but cannot be read; null (leg not required)
+ * when the file is absent or names no host, which is the shipped template's state.
+ */
 export function readInventory(path: string): string | null {
   if (!existsSync(path)) return null;
-  try { return readFileSync(path, "utf-8"); } catch { return ""; }
+  try {
+    const text = readFileSync(path, "utf-8");
+    return inventoryNamesHost(text) ? text : null;
+  } catch { return ""; }
 }
 
 const canonicalHost = (host: string) => host.trim().toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
@@ -790,6 +805,38 @@ export function analyticsRegistryGaps(apex: string, files: AnalyticsRegistryFile
   } catch { return []; }
 }
 
+export interface AnalyticsLeg {
+  /** analyticsRegistryConfigured(): false skips the whole leg (page probe and registry), the shipped state. */
+  configured: boolean;
+  registryFiles: AnalyticsRegistryFile[] | null;
+  registryUnavailable: string | null;
+}
+
+/** Both analytics checks for one deployed host; empty when the leg is skipped (not configured, or opted out in PROJECTS.md). */
+export async function analyticsLegGaps(
+  host: string,
+  projects: string,
+  leg: AnalyticsLeg,
+  fetcher: typeof fetch = PROBE_FETCH,
+): Promise<string[]> {
+  const apex = host.replace(/^www\./, "");
+  if (!leg.configured || analyticsOptedOut(projects, apex)) return [];
+  const missing: string[] = [];
+  const analytics = await probeAnalytics(host, fetcher);
+  if (analytics) {
+    const aGaps = analyticsGaps(analytics);
+    if (aGaps.length)
+      missing.push(`analytics — ${aGaps.join("; ")} (ship assets/analytics.js with SOURCE = "${apex}")`);
+  } else {
+    // A probe that could not read the page proves nothing, so it is a gap, not a pass.
+    missing.push(`analytics — probe could not read https://${host}/ (unreachable, non-2xx, or redirected off-host); fix the page, or mark the PROJECTS.md domain cell no-analytics if this host serves no pages`);
+  }
+  if (leg.registryUnavailable) missing.push(`Analytics registries could not be checked: ${leg.registryUnavailable}`);
+  const registryGaps = analyticsRegistryGaps(apex, leg.registryFiles);
+  if (registryGaps.length) missing.push(`Analytics registries missing "${apex}": ${registryGaps.join(", ")} (then redeploy the analytics registry)`);
+  return missing;
+}
+
 /**
  * TranscriptParser answers a read error with an empty transcript, so empty text is evidence only
  * when the file really is an empty file; anything else (missing, not a file, unreadable bytes) throws.
@@ -845,10 +892,13 @@ export async function run(
     let registryFiles: AnalyticsRegistryFile[] | null = null;
     // Not configured skips the leg; configured but unusable is a gap (2026-10-13 audit, finding 23).
     let registryUnavailable: string | null = null;
+    // The analytics page probe rides on the same signal: no registry configured means analytics is not set up here.
+    let analyticsOn = false;
     try {
       const raw = existsSync(REGISTRY_CONFIG) ? readFileSync(REGISTRY_CONFIG, "utf-8") : null;
       const config = parseAnalyticsRegistryConfig(raw);
-      if (analyticsRegistryConfigured(raw)) {
+      analyticsOn = analyticsRegistryConfigured(raw);
+      if (analyticsOn) {
         if (!config) registryUnavailable = "the analytics registry config in deploy-registration-gate.json is invalid";
         else {
           const dir = resolveAnalyticsRegistryDir(projects, config.project, homedir());
@@ -857,7 +907,8 @@ export async function run(
         }
       }
     } catch {
-      if (existsSync(REGISTRY_CONFIG)) registryUnavailable = "deploy-registration-gate.json could not be read";
+      // A config that exists but cannot be read cannot say it is unconfigured.
+      if (existsSync(REGISTRY_CONFIG)) { analyticsOn = true; registryUnavailable = "deploy-registration-gate.json could not be read"; }
     }
     const seen = blockedSet();
     const sid = (input as { session_id?: string }).session_id ?? "s";
@@ -875,24 +926,8 @@ export async function run(
       if (seen.has(cleanKey)) continue;
       const fp = `${sid}:${turn}:${d}`;
       if (seen.has(fp)) continue;
-      const apex = d.replace(/^www\./, "");
       const missing: string[] = registrationGaps(d, projects, inventory, bunkerConfigsOnce());
-
-      if (!analyticsOptedOut(projects, apex)) {
-        const analytics = await probeAnalytics(d);
-        if (analytics) {
-          const aGaps = analyticsGaps(analytics);
-          if (aGaps.length)
-            missing.push(`analytics — ${aGaps.join("; ")} (ship assets/analytics.js with SOURCE = "${apex}")`);
-        } else {
-          // A probe that could not read the page proves nothing, so it is a gap, not a pass.
-          missing.push(`analytics — probe could not read https://${d}/ (unreachable, non-2xx, or redirected off-host); fix the page, or mark the PROJECTS.md domain cell no-analytics if this host serves no pages`);
-        }
-
-        if (registryUnavailable) missing.push(`Analytics registries could not be checked: ${registryUnavailable}`);
-        const registryGaps = analyticsRegistryGaps(apex, registryFiles);
-        if (registryGaps.length) missing.push(`Analytics registries missing "${apex}": ${registryGaps.join(", ")} (then redeploy the analytics registry)`);
-      }
+      missing.push(...await analyticsLegGaps(d, projects, { configured: analyticsOn, registryFiles, registryUnavailable }));
 
       if (existsSync(SWEEP_TOOL)) {
         const gaps = await hardeningGapsWithRetry(d);
