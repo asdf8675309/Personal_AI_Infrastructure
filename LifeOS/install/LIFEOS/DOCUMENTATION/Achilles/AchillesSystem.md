@@ -1,5 +1,5 @@
 ---
-version: 1.4.0
+version: 1.5.0
 ---
 
 # Achilles — the vulnerability management system
@@ -38,6 +38,7 @@ banner (the scanner did until 2026-09-07 — ISA Decisions).
 | Registry | `LIFEOS/USER/SECURITY/ACHILLES/registry.json` | typed entries, git-audited, private |
 | CLI | `LIFEOS/TOOLS/Achilles.ts` | add · list · show · update · close · reopen · ticket · sync-scanner · stats · open-crit · gen-stack · classify · apply · backfill-risk · relabel · expire-acceptances · unmapped — every mutation passes invariants; `ticket` opens the work-repo issue and `close` closes it (Achilles owns both ends) |
 | Scanner leg | `LIFEOS/TOOLS/AchillesSync.ts` + workflow `achilles-sync` | hourly at :20 (after the scanner's :00 run), headless: mirrors the scanner's findings ledger — persisted findings (3+ consecutive fails, never `availability`) register as `workflows-scanner` entries (entries stored under the scanner's old source name resolve to it through an alias), resolved ones close with the reason mapped, retired-then-back ones reopen; critical/high get a ticket. Read-only toward the scanner. Same run, browser-patch leg (2026-09-15): an open Synapse entry affecting Google Chrome closes as remediated when the installed build (Info.plist) is at or above the highest build number on the story it links — a browser that auto-updates can sit for days already patched |
+| Local scanner | `LIFEOS/TOOLS/ScanRun.ts` + adapters in `LIFEOS/TOOLS/scanners/` + workflow `security-scan` + config `LIFEOS/USER/SECURITY/SCANNERS/scanners.json` | nightly, on your own machine: runs the scanners you enable (`baseline`, `nuclei`, `metis`, `supplychain`) against the targets you list and writes the scanner ledger the scanner leg reads. Setup: § Local nightly scanner |
 | Stack manifest | `LIFEOS/USER/SECURITY/ACHILLES/stack.json` | owned-tech terms generated from the Atlas snapshot + GEAR.md (`gen-stack`) |
 | Pulse module | `LIFEOS/PULSE/modules/achilles.ts` | GET `/api/achilles` (registry stats and entries, plus the newest security audit's coverage and exposure line), `/api/achilles/banner`, `/api/achilles/report` (the newest security audit report); read-only |
 | Pulse page | `Observability/src/app/achilles/page.tsx` | the board: open by severity, history, categories |
@@ -172,7 +173,158 @@ in the security audit's coverage, set the `workflows-scanner` finder in
 nor a ledger, that finder exits 0 with "nothing to sync" and still counts as ran. The `achilles-sync`
 and `security-audit` workflow definitions are maintainer-side: on a public
 install, schedule `sync-scanner` and `bun LIFEOS/TOOLS/SecurityAudit.ts run`
-yourself.
+yourself (the `security-scan` workflow below already schedules `sync-scanner` after
+each nightly scan).
+
+## Local nightly scanner
+
+`LIFEOS/TOOLS/ScanRun.ts` is a scanner you can run on your own machine. It is the
+writer of the ledger above: you list the sites and repos you own, it runs the
+scanners you enable each night, and it keeps `scanner-findings.jsonl` current.
+No Worker, VM or vendor account is needed. A configured Worker still wins over
+the ledger (Precedence, above), so use one or the other.
+
+Four scanners ship. Each is one file in `LIFEOS/TOOLS/scanners/`.
+
+| Scanner | Handles | Needs | What it checks |
+|---|---|---|---|
+| `baseline` | URL targets | nothing | TLS certificate expiry, security headers (HSTS, CSP, `nosniff`, clickjacking), HTTP-to-HTTPS redirect, and an exposed `/.git/HEAD`, `/.env` or `/server-status` (confirmed by content, so a single-page app that answers 200 to every path is not a hit) |
+| `nuclei` | URL targets | the `nuclei` binary and its templates | nuclei templates with `intrusive`, `dos`, `fuzz` and `brute` excluded and a rate limit of 10 requests a second; no update check and no interaction server |
+| `metis` | repo targets | Metis, set up with the model provider you want it to use | AI-assisted code review. Each finding must match the source (file inside the repo, line exists, quoted code present) or it is dropped |
+| `supplychain` | repo targets | nothing | known-malicious npm releases in `bun.lock` and `package-lock.json`, through `PackageScan.ts` and OSV |
+
+### Set it up
+
+1. **List your targets.** Edit `LIFEOS/USER/SECURITY/SCANNERS/scanners.json`. It
+   ships with no targets, and a run with none does nothing and says so.
+
+   ```json
+   {
+     "targets": [
+       { "kind": "url", "value": "https://www.google.com" },
+       { "kind": "repo", "value": "~/Projects/my-app" }
+     ],
+     "scanners": {
+       "baseline": { "enabled": true },
+       "nuclei": { "enabled": true, "rate_limit": 10 },
+       "supplychain": { "enabled": true },
+       "metis": { "enabled": false }
+     }
+   }
+   ```
+
+   `kind` is `url` (an http or https URL, no credentials) or `repo` (a directory).
+   Only list what you own. A scanner enabled in the file but absent from the
+   machine reports `unavailable` and never counts as a clean scan.
+2. **Install what you want beyond `baseline`.** For nuclei: `brew install nuclei`
+   (or the releases page at github.com/projectdiscovery/nuclei), then
+   `nuclei -update-templates` once. For Metis: install it and set up its model
+   provider, then give the runner the command that reviews one repo and writes a
+   report. Metis's command line changes between releases, so the argv is yours,
+   with `{repo}` and `{out}` filled in (the report is read from `{out}` if the
+   command wrote one, else from its stdout; SARIF and Metis's JSON review list
+   are both read):
+
+   ```json
+   "metis": { "enabled": true, "command": ["metis", "<your review flags>", "{repo}", "--output-file", "{out}"], "timeout_minutes": 60 }
+   ```
+
+   Metis sends code to whichever model provider you configured for it, which is
+   a cost and a data decision. Measure a run on one repo before you schedule it nightly.
+3. **Try it once.** `bun LIFEOS/TOOLS/ScanRun.ts run`, then
+   `bun LIFEOS/TOOLS/ScanRun.ts status`. Status says what each enabled scanner
+   did (`ran`, `skipped`, `unavailable` or `failed`), the reason, and warns when
+   the last run is older than 36 hours.
+4. **Schedule it.** The `security-scan` workflow ships in
+   `LIFEOS/USER/WORKFLOWS/security-scan.workflow.yaml`: 03:00 in the principal's
+   time zone each night, then `Achilles.ts sync-scanner` so the morning findings
+   are in Achilles. Install the schedule once with
+   `bun LIFEOS/WORKFLOWS/engine/schedule-install.ts install security-scan`, and
+   check it with `bun LIFEOS/WORKFLOWS/workflow.ts next security-scan`. It runs
+   through the Workflows dispatcher; it adds no launchd job of its own.
+5. **Count it in the audit (optional).** Set the `workflows-scanner` finder in
+   `USER/SECURITY/AUDIT/finders.json` to `"mode": "run"` as described above.
+6. **Read it in the morning.** Persisted findings appear on the Pulse `/achilles`
+   page, critical and high ones raise the banner and the ticket path, and
+   Socrates SOC-0001 and SOC-0002 read the same ledger.
+
+### How the ledger is kept
+
+- **Tied to a scanner by name.** Every `check` starts with the scanner's name and
+  a slash (`baseline/hsts-missing`, `nuclei/git-config`). The runner adds the
+  prefix, so an adapter returns bare ids.
+- **Seen again** keeps `first_seen`, sets `last_seen` and adds one to `seen_count`.
+  A second run within 6 hours of the last sighting is the same night and adds
+  nothing, so a manual run does not speed up the persistence rule.
+- **Gone** on a night its scanner ran and covered that target sets `resolved_at`
+  and `resolved_reason: "pass"`. A finding whose scanner did not run (missing,
+  disabled, failed, or it could not reach that target) is left exactly as it was.
+  A finding that comes back after resolving is a new record with a new `first_seen`.
+- **Persistence.** Achilles registers a finding once `seen_count` reaches
+  `PERSIST_AFTER` in `AchillesSync.ts` (3). With one scan a night that is three
+  nights before a weakness is filed.
+- **Resolved records** stay 30 days so the sync can close their entries, then drop out.
+- **No run, no ledger.** If no scanner ran, the ledger is neither created nor
+  changed: an empty ledger would read as a clean scan. If a scanner ran and
+  found nothing, the ledger is written empty.
+- **Atomic.** The ledger is written to a temp file and renamed over the old one;
+  a failed write leaves the previous ledger in place. A ledger that does not
+  parse is never overwritten: the run stops and names the file and line.
+
+### Safety
+
+- **Only your targets.** Every adapter is handed only the targets you listed for
+  the kinds it handles, and the runner drops any finding whose target is not on
+  that list. `baseline` follows a redirect only to the same origin. nuclei
+  records for a host or a match location that is not listed are dropped.
+- **Only read-only checks.** Nothing writes to a target. `baseline` sends GET
+  requests to the listed origin, to `/.git/HEAD`, `/.env` and `/server-status`
+  on it, and to plain-HTTP port 80 of an https target on the default port. The
+  content of an exposed `.env` is never recorded.
+- **What leaves the machine.** `supplychain` sends package names and versions to
+  api.osv.dev. `metis` sends code to your Metis model provider. Nothing else
+  goes anywhere but your listed targets.
+
+### Add your own scanner
+
+One file and one config entry; the runner is not edited. Put the file in
+`LIFEOS/USER/SECURITY/SCANNERS/adapters/` (yours, survives upgrades) and add the
+scanner's name to `scanners` in `scanners.json`.
+
+```ts
+import type { ScannerAdapter } from "../../../../TOOLS/scanners/types";
+
+const adapter: ScannerAdapter = {
+  name: "robots-check",          // lowercase letters, digits, hyphens
+  description: "Flags a site with no robots.txt",
+  kinds: ["url"],                // "url", "repo" or both
+  async run(ctx) {
+    const findings = [];
+    const covered = [];
+    for (const t of ctx.targets) {
+      const res = await fetch(new URL("/robots.txt", t.value));
+      covered.push(t.value);     // scanned completely: findings gone from this target resolve
+      if (res.status === 404) findings.push({ target: t.value, category: "config", check: "robots-missing", severity: "low", evidence: "GET /robots.txt returned 404" });
+    }
+    return { status: "ran", findings, covered };
+  },
+};
+export default adapter;
+```
+
+`ctx.exec` runs a program without a shell and `ctx.which` finds one on PATH; use
+them (rather than spawning directly) so tests can replay recorded output. Return
+`status: "unavailable"` with an install hint when your tool is missing, and throw
+when it breaks. A shipped scanner wins a name clash, a file that fails to load is
+skipped and reported in `status`, and a finding may use any category except
+`availability`; `client-secrets` and `sensitive-files` are the two Socrates SOC-0002
+reads.
+
+Environment overrides, for tests: `SCANRUN_HOME` (config, last-run record, user
+adapters), `SCANRUN_ADAPTER_DIR`, `SCANRUN_SHIPPED_ADAPTER_DIR`, and
+`ACHILLES_SCANNER_LEDGER_PATH`. `ScanRun.ts run` exits 1 when the config or ledger
+cannot be read or written; a scanner that fails is shown by `status` (exit 1) but
+does not stop the sync from mirroring what the others found.
 
 ## The flowing system (2026-09-15)
 

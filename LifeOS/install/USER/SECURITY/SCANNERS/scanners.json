@@ -1,0 +1,10 @@
+{
+  "_comment": "The local nightly scan. List what you own under targets, then keep the scanners you want enabled. With no targets the run does nothing. kind is url (live checks: baseline, nuclei) or repo (code checks: metis, supplychain; value is a directory). The scan contacts only the URLs listed here. Setup: LIFEOS/DOCUMENTATION/Achilles/AchillesSystem.md, Local nightly scanner. Keys starting with _ are ignored.",
+  "targets": [],
+  "scanners": {
+    "baseline": { "enabled": true },
+    "nuclei": { "enabled": true, "rate_limit": 10 },
+    "supplychain": { "enabled": true },
+    "metis": { "enabled": false }
+  }
+}

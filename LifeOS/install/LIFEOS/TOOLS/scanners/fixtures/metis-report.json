@@ -1,0 +1,47 @@
+{
+  "reviews": [
+    {
+      "file": "src/db.ts",
+      "line_number": 4,
+      "issue": "SQL built by string concatenation with request input",
+      "severity": "High",
+      "cwe": "CWE-89",
+      "reasoning": "The query text includes req.query.id unescaped.",
+      "code_snippet": "const rows = db.query(\"SELECT * FROM users WHERE id = \" + req.query.id);"
+    },
+    {
+      "file": "src/auth.ts",
+      "line": 2,
+      "issue": "Hard-coded credential in source",
+      "severity": "Critical",
+      "cwe": "CWE-798",
+      "code_snippet": "const password = \"hunter2\";"
+    },
+    {
+      "file": "src/db.ts",
+      "line_number": 3,
+      "issue": "Planted finding: eval of user input",
+      "severity": "High",
+      "cwe": "CWE-95",
+      "code_snippet": "eval(req.body.expression);"
+    },
+    {
+      "file": "src/missing.ts",
+      "line_number": 1,
+      "issue": "Finding in a file that does not exist",
+      "severity": "High"
+    },
+    {
+      "file": "src/auth.ts",
+      "line_number": 400,
+      "issue": "Finding on a line past the end of the file",
+      "severity": "Medium"
+    },
+    {
+      "file": "../outside.ts",
+      "line_number": 1,
+      "issue": "Finding in a file outside the repo",
+      "severity": "High"
+    }
+  ]
+}

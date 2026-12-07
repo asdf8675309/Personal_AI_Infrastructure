@@ -1,0 +1,18 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": { "driver": { "name": "metis" } },
+      "results": [
+        {
+          "ruleId": "CWE-79",
+          "level": "warning",
+          "message": { "text": "User input is written into the page without escaping" },
+          "locations": [
+            { "physicalLocation": { "artifactLocation": { "uri": "src/page.ts" }, "region": { "startLine": 2, "snippet": { "text": "el.innerHTML = location.hash;" } } } }
+          ]
+        }
+      ]
+    }
+  ]
+}

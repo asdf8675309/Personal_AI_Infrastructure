@@ -1,0 +1,38 @@
+version: 2
+name: security-scan
+description: "Every night, scan the sites and repos listed in USER/SECURITY/SCANNERS/scanners.json with the scanners you enabled, write the scanner ledger, then let Achilles read it. With no targets listed it does nothing."
+sop: DOCUMENTATION/Achilles/AchillesSystem.md
+runs_on: local
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "0 3 * * *"
+    timezone: principal
+    missed_run: once
+    grace_minutes: 360
+steps:
+  scan:
+    kind: command
+    description: "Run the enabled scanners against the listed targets and merge the results into the scanner ledger."
+    side_effects: [ read, write ]
+    timeout_ms: 7200000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; exec bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/TOOLS/ScanRun.ts" run --json' ]
+    output:
+      type: object
+      required: [ outcome, scanners ]
+      properties:
+        outcome: { type: string }
+        scanners: { type: array }
+  sync:
+    kind: command
+    description: "Mirror the ledger into Achilles: persisted findings register, resolved ones close, critical and high get a ticket."
+    needs: [ scan ]
+    side_effects: [ read, write, outbound ]
+    recipient: principal
+    timeout_ms: 600000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; exec bun "${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}/TOOLS/Achilles.ts" sync-scanner' ]
+    output:
+      type: object
+result: { $ref: steps.scan.output }
